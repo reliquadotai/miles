@@ -278,22 +278,20 @@ class TinkerService:
         async with self._trainer_lock:
             if self.models.get(record.model_id) is not record:
                 return
-            if load is None:
-                failure = await self.backend.load_slot(record.slot, record.lora_rank, record.lora_alpha)
-                result = {"op": "create_model", "model_id": record.model_id}
-            else:
-                # the checkpoint initializes the slot: no empty adapter first; errors split as in _run_barrier
+            failure = await self.backend.load_slot(record.slot, record.lora_rank, record.lora_alpha)
+            record.slot_initialized = True
+            if failure is None and load is not None:
+                # the trainer loads a checkpoint into a claimed slot (as create_model then load_weights)
                 try:
                     failure = await self._load_state(record, load)
                 except (UserInputError, OwnershipError) as error:
-                    record.slot_initialized = True
                     await self._close_model(record.model_id, str(error), "user")
                     return
-                result = {"op": "load_state", "model_id": record.model_id, "path": load["path"]}
-            record.slot_initialized = True
             if failure is not None and "error" in failure:
-                await self._close_model(record.model_id, failure["error"], "server")
+                await self._close_model(record.model_id, failure["error"], failure.get("error_category", "server"))
                 return
+            result = {"op": "create_model", "model_id": record.model_id} if load is None else {
+                "op": "load_state", "model_id": record.model_id, "path": load["path"]}
             self.futures.resolve(record.create_request_id, result)
 
     def get_model(self, tenant: str, model_id: str) -> ModelRecord:
