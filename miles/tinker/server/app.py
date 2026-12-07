@@ -13,6 +13,7 @@ from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import NotFoundError, OwnershipError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
+    decode_create_via_load,
     decode_sample_request,
     render_result,
     validate_create_model,
@@ -31,7 +32,6 @@ RETRIEVE_LONG_POLL_S = 30.0
 COMMAND_ROUTES = {
     "/api/v1/optim_step": "optim_step",
     "/api/v1/save_weights": "save_state",
-    "/api/v1/load_weights": "load_state",
     "/api/v1/save_weights_for_sampler": "save_weights_for_sampler",
     "/api/v1/save_weights_external": "save_weights_external",
 }
@@ -160,6 +160,17 @@ def build_app(service: TinkerService) -> FastAPI:
             return command
 
         app.post(route)(_command_handler(route_op))
+
+    @app.post("/api/v1/load_weights")
+    async def load_weights(request: Request):
+        payload = await request.json()
+        if isinstance(payload, dict) and "model_id" in payload:
+            # SDK 0.36.0: a load into a model create_model made
+            op, decoded = decode_command("load_state", payload)
+            request_id = service.submit(_tenant(request), op, decoded)
+            return {"request_id": request_id, "model_id": decoded["model_id"]}
+        request_id, model_id = service.create_model_via_load(_tenant(request), decode_create_via_load(payload))
+        return {"request_id": request_id, "model_id": model_id}
 
     @app.post("/api/v1/weights_info")
     async def weights_info(request: Request):

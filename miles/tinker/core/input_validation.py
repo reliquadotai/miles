@@ -43,6 +43,7 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
         config_keys = {
             "ppo": ("clip_low_threshold", "clip_high_threshold"),
             "cispo": ("clip_low_threshold", "clip_high_threshold"),
+            "gspo": ("clip_low_threshold", "clip_high_threshold"),
             "dro": ("beta",),
             "gumbel_match": ("temperature",),
             "reliquary_gate": ("temperature", "min_match", "terminal_check"),
@@ -80,6 +81,8 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
                     f"datum {index}: loss_fn_inputs[{wire_key!r}] has {len(values)} values "
                     f"for {datum['target_len']} target tokens"
                 )
+        if payload["loss_fn"] == "gspo" and not any(datum["sequence_ratio_mask"]):
+            raise UserInputError(f"datum {index}: loss_fn_inputs['sequence_ratio_mask'] must mark at least one token")
         if payload["loss_fn"] == "reliquary_gate" and len(set(datum["group_ids"])) != 1:
             raise UserInputError(f"datum {index}: loss_fn_inputs['group_ids'] must repeat one group id")
         unread = [
@@ -126,8 +129,8 @@ def validate_seq_id(value, name: str, minimum: int = 1) -> int:
 
 
 def validate_checkpoint_segment(segment: str) -> None:
-    """Reject client path segments that could escape the checkpoint root."""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None:
+    """Reject client path segments that could escape the checkpoint root (':' is in SDK 0.42's model ids)."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", segment) is None:
         raise UserInputError(f"invalid checkpoint path segment {segment!r}")
 
 

@@ -35,6 +35,7 @@ LOSS_INPUT_KEYS = {
     "logprobs": "sampling_logprobs",
     "draw_keys": "draw_keys",
     "draw_mask": "draw_mask",
+    "sequence_ratio_mask": "sequence_ratio_mask",
     # reliquary_gate: the rollout's group, one value repeated over the datum (the gateway judges groups itself)
     "group_ids": "group_ids",
 }
@@ -48,6 +49,7 @@ LOSS_FN_INPUTS = {
     "ppo": ("logprobs", "advantages"),
     "cispo": ("logprobs", "advantages"),
     "dro": ("logprobs", "advantages"),
+    "gspo": ("logprobs", "advantages", "sequence_ratio_mask"),
     "gumbel_match": ("logprobs", "advantages", "draw_keys"),
     "reliquary_gate": ("logprobs", "advantages", "draw_keys", "draw_mask", "group_ids"),
 }

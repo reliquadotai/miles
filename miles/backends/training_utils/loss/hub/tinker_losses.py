@@ -19,6 +19,8 @@ from miles.utils.types import RolloutBatch
 PPO_DEFAULTS = {"clip_low_threshold": 0.8, "clip_high_threshold": 1.2}
 CISPO_DEFAULTS = {"clip_low_threshold": 0.0, "clip_high_threshold": 4.0}
 DRO_DEFAULTS = {"beta": 0.05}
+# Tinker's defaults, the GSPO paper's range
+GSPO_DEFAULTS = {"clip_low_threshold": 1 - 3e-4, "clip_high_threshold": 1 + 4e-4}
 
 
 def _target_logprobs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> list[torch.Tensor]:
@@ -213,6 +215,46 @@ def cispo_loss_function(
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
+def gspo_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict]:
+    """Tinker's GSPO: one detached sequence log-ratio, the mean over the tokens ``sequence_ratio_mask`` marks,
+    carried by every token's ratio and clipped PPO-style; summed like the other Tinker losses."""
+    config = batch.get("loss_fn_config") or {}
+    clip_low = config.get("clip_low_threshold", GSPO_DEFAULTS["clip_low_threshold"])
+    clip_high = config.get("clip_high_threshold", GSPO_DEFAULTS["clip_high_threshold"])
+    log_probs = _target_logprobs(args, batch, logits)
+    sampling_log_probs = [_as_tensor_like(value, log_prob) for value, log_prob in zip(
+        batch["rollout_log_probs"], log_probs, strict=True)]
+    masks = _local_response_masks(args, batch, log_probs)
+    in_ratio = [
+        (_as_tensor_like(value, log_prob) != 0).to(log_prob.dtype) * mask
+        for value, log_prob, mask in zip(
+            _local_response_values(args, batch, batch["sequence_ratio_mask"]), log_probs, masks, strict=True
+        )
+    ]
+    # the sequence mean spans every CP shard; it is detached, so a plain sum-reduce is exact
+    sums_and_counts = torch.stack([
+        torch.stack([((log_prob.detach() - sampling) * marked).sum(), marked.sum()])
+        for log_prob, sampling, marked in zip(log_probs, sampling_log_probs, in_ratio, strict=True)
+    ]) if log_probs else None
+    if sums_and_counts is not None and get_parallel_state().cp.size > 1:
+        dist.all_reduce(sums_and_counts, group=get_parallel_state().cp.group)
+    per_datum_losses = []
+    for i, (log_prob, advantage, mask) in enumerate(zip(
+        log_probs, _local_response_values(args, batch, batch["advantages"]), masks, strict=True
+    )):
+        sequence_log_ratio = sums_and_counts[i, 0] / sums_and_counts[i, 1].clamp(min=1)
+        ratio = torch.exp(sequence_log_ratio + log_prob - log_prob.detach())
+        advantages = _as_tensor_like(advantage, log_prob)
+        objective = torch.minimum(ratio * advantages, torch.clamp(ratio, clip_low, clip_high) * advantages)
+        per_datum_losses.append(-(objective * mask).sum())
+    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+
+
 def dro_loss_function(
     args: Namespace,
     batch: RolloutBatch,
@@ -242,6 +284,7 @@ TINKER_LOSS_FUNCTIONS = {
     "ppo": ppo_loss_function,
     "cispo": cispo_loss_function,
     "dro": dro_loss_function,
+    "gspo": gspo_loss_function,
 }
 
 

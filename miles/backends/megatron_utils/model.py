@@ -504,6 +504,7 @@ def run_forward_backward_pass(
                 "loss_weights",
                 "draw_keys",
                 "draw_mask",
+                "sequence_ratio_mask",
                 "target_tokens",
                 "sample_indices",
                 *sampling_mask_keys,

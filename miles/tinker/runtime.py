@@ -43,6 +43,7 @@ DATUM_TO_BATCH_KEYS = {
     "sampling_logprobs": "rollout_log_probs",
     "draw_keys": "draw_keys",
     "draw_mask": "draw_mask",
+    "sequence_ratio_mask": "sequence_ratio_mask",
 }
 
 

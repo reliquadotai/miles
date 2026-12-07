@@ -168,15 +168,20 @@ class TinkerService:
         session.last_heartbeat = time.monotonic()
         return True
 
+    def _retried_model(self, tenant: str, session, model_seq_id: int) -> tuple[str, str] | None:
+        if (previous := session.models_by_seq.get(model_seq_id)) is None:
+            return None
+        request_id, model_id = previous
+        request_id = self.futures.request_id_for_retry(request_id, model_id, tenant)
+        session.models_by_seq[model_seq_id] = (request_id, model_id)
+        return request_id, model_id
+
     def create_model(self, tenant: str, payload: dict) -> tuple[str, str]:
         """Two-phase like every command: allocate now, initialize the slot behind the future."""
         session = self._session_for(tenant, payload["session_id"])
         model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
-        if (previous := session.models_by_seq.get(model_seq_id)) is not None:
-            request_id, model_id = previous
-            request_id = self.futures.request_id_for_retry(request_id, model_id, tenant)
-            session.models_by_seq[model_seq_id] = (request_id, model_id)
-            return request_id, model_id
+        if (retried := self._retried_model(tenant, session, model_seq_id)) is not None:
+            return retried
         base_model = payload["base_model"]
         if base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
@@ -193,6 +198,55 @@ class TinkerService:
             validate_model_config(lora_config, self.config)
             rank = lora_config.get("rank", 32)
             alpha = self.config.lora_alpha if self.config.lora_alpha is not None else float(2 * rank)
+        model_id = f"model-{uuid.uuid4().hex[:12]}"
+        return self._allocate_model(tenant, payload["session_id"], model_seq_id, model_id, base_model, rank, alpha)
+
+    def create_model_via_load(self, tenant: str, payload: dict) -> tuple[str, str]:
+        """SDK 0.42: a load_weights with session addressing creates the model from the checkpoint (its base model
+        and LoRA rank) under the id the SDK derives itself, ``<session_id>:train:<model_seq_id>``."""
+        session = self._session_for(tenant, payload["session_id"])
+        model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
+        if (retried := self._retried_model(tenant, session, model_seq_id)) is not None:
+            return retried
+        base_model = payload["base_model"] or self.config.base_model
+        if base_model != self.config.base_model:
+            raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
+        _, kind, _ = parse_tinker_path(payload["path"])
+        if kind != "weights":
+            raise UserInputError(f"cannot load {kind} into a training model; use a save_state checkpoint")
+        source = self.weights_info(payload["weights_access_token"] or tenant, payload["path"])
+        if source["base_model"] != base_model:
+            raise UserInputError(f"checkpoint {payload['path']!r} was trained from {source['base_model']!r}")
+        if self.config.full_training:
+            rank, alpha = None, None
+        else:
+            rank = source["lora_rank"]
+            # the checkpoint's layout must be the gateway's fixed one
+            validate_model_config(
+                {key: source.get(key) for key in ("rank", "train_attn", "train_mlp", "train_unembed")} | {"rank": rank},
+                self.config,
+            )
+            # the checkpoint's own alpha replaces this when it loads
+            alpha = self.config.lora_alpha if self.config.lora_alpha is not None else float(2 * rank)
+        model_id = f"{payload['session_id']}:train:{model_seq_id}"
+        load = {key: payload[key] for key in ("path", "optimizer", "weights_access_token")}
+        return self._allocate_model(
+            tenant, payload["session_id"], model_seq_id, model_id, base_model, rank, alpha, load=load
+        )
+
+    def _allocate_model(
+        self,
+        tenant: str,
+        session_id: str,
+        model_seq_id: int,
+        model_id: str,
+        base_model: str,
+        rank: int | None,
+        alpha: float | None,
+        load: dict | None = None,
+    ) -> tuple[str, str]:
+        if model_id in self.models:
+            raise UserInputError(f"model {model_id!r} already exists")
         if not self.free_slots:
             if self.config.full_training:
                 raise UserInputError("full training supports one active model per trainer")
@@ -200,11 +254,10 @@ class TinkerService:
         slot = min(self.free_slots)
         self.free_slots.remove(slot)
 
-        model_id = f"model-{uuid.uuid4().hex[:12]}"
         future = self.futures.create(model_id, tenant)
         record = ModelRecord(
             model_id=model_id,
-            session_id=payload["session_id"],
+            session_id=session_id,
             tenant=tenant,
             slot=slot,
             base_model=base_model,
@@ -214,23 +267,34 @@ class TinkerService:
         )
         self.models[model_id] = record
         self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
-        task = asyncio.create_task(self._run_create_model(record))
+        task = asyncio.create_task(self._run_create_model(record, load))
         self._create_tasks.add(task)
         task.add_done_callback(self._create_tasks.discard)
         task.add_done_callback(self._observe_background_task)
-        session.models_by_seq[model_seq_id] = (future.request_id, model_id)
+        self._session_for(tenant, session_id).models_by_seq[model_seq_id] = (future.request_id, model_id)
         return future.request_id, model_id
 
-    async def _run_create_model(self, record: ModelRecord) -> None:
+    async def _run_create_model(self, record: ModelRecord, load: dict | None = None) -> None:
         async with self._trainer_lock:
             if self.models.get(record.model_id) is not record:
                 return
-            failure = await self.backend.load_slot(record.slot, record.lora_rank, record.lora_alpha)
+            if load is None:
+                failure = await self.backend.load_slot(record.slot, record.lora_rank, record.lora_alpha)
+                result = {"op": "create_model", "model_id": record.model_id}
+            else:
+                # the checkpoint initializes the slot: no empty adapter first; errors split as in _run_barrier
+                try:
+                    failure = await self._load_state(record, load)
+                except (UserInputError, OwnershipError) as error:
+                    record.slot_initialized = True
+                    await self._close_model(record.model_id, str(error), "user")
+                    return
+                result = {"op": "load_state", "model_id": record.model_id, "path": load["path"]}
             record.slot_initialized = True
-            if failure is not None:
+            if failure is not None and "error" in failure:
                 await self._close_model(record.model_id, failure["error"], "server")
                 return
-            self.futures.resolve(record.create_request_id, {"op": "create_model", "model_id": record.model_id})
+            self.futures.resolve(record.create_request_id, result)
 
     def get_model(self, tenant: str, model_id: str) -> ModelRecord:
         record = self.models.get(model_id)

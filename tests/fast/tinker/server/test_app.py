@@ -141,9 +141,11 @@ async def test_capabilities_and_telemetry_shapes(client):
     assert (await client.post("/api/v1/telemetry", json={})).json() == {"status": "accepted"}
 
 
-async def test_only_the_pinned_sdk_version_connects(client):
+async def test_only_the_served_sdk_versions_connect(client):
     accepted = await client.post("/api/v1/client/config", json={"sdk_version": TINKER_SDK_VERSION})
     assert accepted.json() == {}
+    # 0.36.0 still connects: Reliquary's trainers drive the gateway with it
+    assert (await client.post("/api/v1/client/config", json={"sdk_version": "0.36.0"})).json() == {}
     rejected = await client.post("/api/v1/client/config", json={"sdk_version": "0.26.2"})
     assert rejected.status_code == 400
     assert f"client is 0.26.2, this gateway serves the tinker=={TINKER_SDK_VERSION}" in rejected.json()["error"]
@@ -183,6 +185,81 @@ async def test_weights_info_answers_the_sdk_resume_probe(client):
     path = (await _poll(client, saved["request_id"]))["path"]
     info = (await client.post("/api/v1/weights_info", json={"tinker_path": path}, headers=_headers())).json()
     assert (info["base_model"], info["is_lora"], info["lora_rank"]) == ("base", True, 8)
+
+
+async def _saved_checkpoint(client, rank: int = 8) -> str:
+    created = (
+        await client.post(
+            "/api/v1/create_model", json=await _model_body(client, lora_config={"rank": rank}), headers=_headers()
+        )
+    ).json()
+    await _poll(client, created["request_id"])
+    saved = (
+        await client.post(
+            "/api/v1/save_weights",
+            json={"model_id": created["model_id"], "seq_id": 1, "path": "ck", "overwrite": False},
+            headers=_headers(),
+        )
+    ).json()
+    return (await _poll(client, saved["request_id"]))["path"]
+
+
+async def test_sdk_042_creates_a_model_by_loading_a_checkpoint(client):
+    """SDK 0.42: the load is the model's first request; the model takes the id the SDK derives."""
+    path = await _saved_checkpoint(client, rank=8)
+    session_id = (await client.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
+    body = {"session_id": session_id, "model_seq_id": 0, "path": path, "optimizer": True, "type": "load_weights"}
+    loaded = (await client.post("/api/v1/load_weights", json=body, headers=_headers())).json()
+    assert loaded["model_id"] == f"{session_id}:train:0"
+    result = await _poll(client, loaded["request_id"])
+    assert result == {"type": "load_weights", "model_id": f"{session_id}:train:0", "path": path}
+    record = client.service.models[loaded["model_id"]]
+    assert record.lora_rank == 8, "the model takes the checkpoint's rank"
+    assert client.service.backend.named("load_slot")[-1]["source"]["load_optimizer"] is True
+
+    # a retried load is the same model; then the model trains and saves under its derived id
+    again = (await client.post("/api/v1/load_weights", json=body, headers=_headers())).json()
+    assert again["model_id"] == loaded["model_id"]
+    fb = (
+        await client.post("/api/v1/forward_backward", json=_fb_body(loaded["model_id"], 1), headers=_headers())
+    ).json()
+    assert "loss_fn_outputs" in await _poll(client, fb["request_id"])
+    saved = (
+        await client.post(
+            "/api/v1/save_weights",
+            json={"model_id": loaded["model_id"], "seq_id": 2, "path": "next", "overwrite": False},
+            headers=_headers(),
+        )
+    ).json()
+    assert (await _poll(client, saved["request_id"]))["path"] == f"tinker://{loaded['model_id']}/weights/next"
+
+
+async def test_a_create_via_load_of_a_foreign_or_sampler_checkpoint_is_refused(client):
+    path = await _saved_checkpoint(client)
+    session_b = (await client.post("/api/v1/create_session", json={}, headers=_headers("tenant-b"))).json()
+    body = {"session_id": session_b["session_id"], "model_seq_id": 0, "path": path, "optimizer": False}
+    foreign = await client.post("/api/v1/load_weights", json=body, headers=_headers("tenant-b"))
+    assert foreign.status_code in (400, 403)
+    session_a = (await client.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
+    sampler = path.replace("/weights/", "/sampler_weights/")
+    body = {"session_id": session_a, "model_seq_id": 0, "path": sampler, "optimizer": False}
+    refused = await client.post("/api/v1/load_weights", json=body, headers=_headers())
+    assert refused.status_code == 400 and "save_state checkpoint" in refused.json()["error"]
+    assert not any(":train:" in model_id for model_id in client.service.models), "a refused load holds no slot"
+
+
+async def test_sdk_036_still_loads_into_a_created_model(client):
+    path = await _saved_checkpoint(client, rank=8)
+    created = (
+        await client.post(
+            "/api/v1/create_model", json=await _model_body(client, lora_config={"rank": 8}), headers=_headers()
+        )
+    ).json()
+    await _poll(client, created["request_id"])
+    body = {"model_id": created["model_id"], "seq_id": 1, "path": path, "optimizer": False, "type": "load_weights"}
+    loaded = (await client.post("/api/v1/load_weights", json=body, headers=_headers())).json()
+    assert loaded["model_id"] == created["model_id"]
+    assert (await _poll(client, loaded["request_id"])) == {"type": "load_weights"}
 
 
 async def test_retrieve_long_polls_until_settlement(client):
