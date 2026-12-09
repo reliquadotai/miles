@@ -51,12 +51,13 @@ def gate_rows(
     vocab_start: int,
     n_valid: int,
     group: dist.ProcessGroup | None = None,
-    temperature: float = 1.0,
+    temperature: float | torch.Tensor = 1.0,
     stochastic_threshold: float = FORCED_SEED_STOCHASTIC_MAXPROB,
 ) -> dict[str, torch.Tensor]:
     """Per row of this rank's vocabulary shard ``logits`` [R, V_local] (columns >= ``n_valid`` are padding):
     ``vstar`` (int64; the miner's token where not drawn), ``gap`` (fp32, 0 where not drawn or matched),
-    ``stochastic`` (bool) and ``match`` (bool: drawn and v* is the miner's token). Collective over ``group``."""
+    ``stochastic`` (bool) and ``match`` (bool: drawn and v* is the miner's token). Collective over ``group``.
+    ``temperature``: one for every row, or a tensor [R] (a datum holding samples drawn at different temperatures)."""
     rows, device = int(logits.shape[0]), logits.device
     keys = keys.to(device=device, dtype=torch.int64)
     targets = targets.to(device=device, dtype=torch.int64)
@@ -72,9 +73,7 @@ def gate_rows(
         step = max(1, _WORKSPACE_BYTES // (n_valid * 8 * 6))
         for start in range(0, rows, step):
             end = min(rows, start + step)
-            x = logits[start:end, :n_valid].detach().float()
-            if temperature != 1.0:
-                x = x / float(temperature)
+            x = _scaled(logits[start:end, :n_valid].detach().float(), temperature, start, end)
             row_max[start:end] = x.max(dim=-1).values
             scores = x + gumbel_noise(keys[start:end], ids)
             chunk_best, chunk_arg = scores.max(dim=-1)  # first index on a tie
@@ -94,9 +93,7 @@ def gate_rows(
         step = max(1, _WORKSPACE_BYTES // (n_valid * 4 * 3))
         for start in range(0, rows, step):
             end = min(rows, start + step)
-            x = logits[start:end, :n_valid].detach().float()
-            if temperature != 1.0:
-                x = x / float(temperature)
+            x = _scaled(logits[start:end, :n_valid].detach().float(), temperature, start, end)
             total[start:end] = (x - global_max[start:end, None]).exp().sum(dim=-1)
     total = _all_reduce(total, dist.ReduceOp.SUM, group)
     stochastic = total.reciprocal() < stochastic_threshold
@@ -104,6 +101,12 @@ def gate_rows(
     match = drawn & (pick == targets)
     gap = torch.where(drawn & ~match, (global_best - own).clamp_min(0.0), torch.zeros_like(global_best))
     return {"vstar": vstar, "gap": gap, "stochastic": stochastic, "match": match}
+
+
+def _scaled(x: torch.Tensor, temperature, start: int, end: int) -> torch.Tensor:
+    if isinstance(temperature, torch.Tensor):
+        return x / temperature[start:end, None].to(device=x.device, dtype=x.dtype)
+    return x if temperature == 1.0 else x / float(temperature)
 
 
 def rollout_tally(match: torch.Tensor, stochastic: torch.Tensor, drawn: torch.Tensor) -> tuple[int, int, int, int]:
@@ -178,17 +181,20 @@ def gate_batch(args, batch, logits, config) -> tuple[list[dict], list[tuple]]:
     local_mask = tl._local_response_values(args, batch, batch["draw_mask"])
     local_targets = tl._local_response_values(args, batch, [list(t) for t in miner_targets])
     per = []
-    for (chunk, _), keys, mask, targets in zip(
+    local_temps = (tl._local_response_values(args, batch, batch["draw_temperature"])
+                   if batch.get("draw_temperature") is not None else [None] * len(local_keys))
+    for (chunk, _), keys, mask, targets, temps in zip(
         get_responses(logits, args=args, unconcat_tokens=label_tokens, total_lengths=batch["total_lengths"],
                       response_lengths=batch["response_lengths"], max_seq_lens=batch.get("max_seq_lens", None)),
-        local_keys, local_mask, local_targets, strict=True,
+        local_keys, local_mask, local_targets, local_temps, strict=True,
     ):
         per.append(gate_rows(
             chunk,
             torch.as_tensor(list(keys), dtype=torch.int64, device=device),
             torch.as_tensor(list(targets), dtype=torch.int64, device=device),
             torch.as_tensor(list(mask), device=device) > 0,
-            vocab_start=vocab_start, n_valid=n_valid, group=tp_group, temperature=temperature,
+            vocab_start=vocab_start, n_valid=n_valid, group=tp_group,
+            temperature=temperature if temps is None else torch.as_tensor(list(temps), dtype=torch.float32),
         ))
 
     # 2) full-length rows on every CP rank (positions are zigzag-sliced), then per-datum verdicts

@@ -84,3 +84,11 @@ def test_one_key_per_completion_token():
     reg, _ = _registry()
     with pytest.raises(ValueError):
         reg.register("a", "s", [1], [2, 3], [1])
+
+
+def test_each_span_carries_its_sample_temperature():
+    reg, _ = _registry()
+    reg.register("a", "t1", [1, 2], [3, 4], [11, 12], temperature=0.7)
+    reg.register("a", "t2", [1, 2, 3, 4, 9], [5], [21])
+    drawn = reg.draw_inputs("a", [1, 2, 3, 4, 9, 5])
+    assert drawn.temperature == [1.0, 0.7, 0.7, 1.0, 1.0]

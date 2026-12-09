@@ -385,9 +385,10 @@ class TinkerService:
         if self.samples is None or payload.get("loss_fn") not in VERIFIED_LOSS_FNS:
             return
         for datum in payload["datums"]:
-            keys, mask, matches = self.samples.draw_inputs(tenant, datum["tokens"])
-            datum["draw_keys"], datum["draw_mask"] = keys, mask
-            datum["sample_matches"] = matches
+            drawn = self.samples.draw_inputs(tenant, datum["tokens"])
+            datum["draw_keys"], datum["draw_mask"] = drawn.keys, drawn.mask
+            datum["draw_temperature"] = drawn.temperature
+            datum["sample_matches"] = drawn.matches
 
     def _record_sample_verdicts(self, refs, outputs) -> None:
         """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""
@@ -936,8 +937,10 @@ class TinkerService:
         keys = sequence.pop("draw_keys", None)
         if self.samples is None or keys is None or tenant is None:
             return
+        temperature = (payload.get("sampling_params") or {}).get("temperature")
         self.samples.register(tenant, sequence_id, payload["prompt_tokens"], sequence["tokens"], keys,
-                              sequence.pop("draw_meta", None))
+                              sequence.pop("draw_meta", None),
+                              temperature=1.0 if temperature is None else float(temperature))
 
     def cancel(self, tenant: str, request_id: str) -> None:
         """Cancel an in-flight sampling future; training commands have no

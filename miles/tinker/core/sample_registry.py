@@ -46,6 +46,7 @@ class Sample:
     prompt_exact: bytes
     completion: tuple[int, ...]
     draw_keys: tuple[int, ...]
+    temperature: float = 1.0
     # who drew it and for which weights, for verdicts and pay
     meta: dict = field(default_factory=dict)
     created: float = 0.0
@@ -58,6 +59,17 @@ class Match:
     target_start: int
     length: int
     meta: dict
+
+
+@dataclass
+class DrawInputs:
+    keys: list[int]
+    mask: list[float]
+    temperature: list[float]
+    matches: list[Match]
+
+    def __iter__(self):  # keys, mask, matches
+        return iter((self.keys, self.mask, self.matches))
 
 
 class SampleRegistry:
@@ -75,7 +87,7 @@ class SampleRegistry:
         return len(self._samples)
 
     def register(self, tenant: str, sample_id: str, prompt: Sequence[int], completion: Sequence[int],
-                 draw_keys: Sequence[int], meta: dict | None = None) -> None:
+                 draw_keys: Sequence[int], meta: dict | None = None, *, temperature: float = 1.0) -> None:
         if len(draw_keys) != len(completion):
             raise ValueError("one draw key per completion token")
         if not completion:
@@ -84,7 +96,7 @@ class SampleRegistry:
         self._expire(tenant, now)
         key = (len(prompt), prefix_hashes(prompt)[-1])
         sample = Sample(sample_id, _exact(prompt), tuple(int(t) for t in completion),
-                        tuple(int(k) for k in draw_keys), dict(meta or {}), now)
+                        tuple(int(k) for k in draw_keys), float(temperature), dict(meta or {}), now)
         self._index.setdefault(tenant, {}).setdefault(key, []).append(sample)
         self._order.setdefault(tenant, OrderedDict())[sample_id] = key
         self._samples[sample_id] = sample
@@ -139,14 +151,15 @@ class SampleRegistry:
                 break
         return found
 
-    def draw_inputs(self, tenant: str, tokens: Sequence[int]) -> tuple[list[int], list[float], list[Match]]:
-        """``draw_keys`` and ``draw_mask`` over the datum's targets (``len(tokens) - 1``), and the matches."""
+    def draw_inputs(self, tenant: str, tokens: Sequence[int]) -> DrawInputs:
+        """``draw_keys``, ``draw_mask`` and ``draw_temperature`` over the datum's targets (``len(tokens) - 1``),
+        and the matches."""
         n_targets = max(len(tokens) - 1, 0)
-        keys, mask = [0] * n_targets, [0.0] * n_targets
-        matches = self.match(tenant, tokens)
-        for m in matches:
+        out = DrawInputs([0] * n_targets, [0.0] * n_targets, [1.0] * n_targets, self.match(tenant, tokens))
+        for m in out.matches:
             sample = self._samples[m.sample_id]
             for i, key in enumerate(sample.draw_keys):
-                keys[m.target_start + i] = key
-                mask[m.target_start + i] = 1.0
-        return keys, mask, matches
+                out.keys[m.target_start + i] = key
+                out.mask[m.target_start + i] = 1.0
+                out.temperature[m.target_start + i] = sample.temperature
+        return out

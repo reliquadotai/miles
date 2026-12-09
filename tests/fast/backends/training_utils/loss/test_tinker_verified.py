@@ -134,3 +134,19 @@ def test_a_rejected_datum_trains_nothing(args):
     start = SHAPES[0][0]
     datum1 = logits.grad[0, start:start + SHAPES[1][0]]
     assert datum1.abs().sum().item() == 0.0, "a rejected datum contributes no gradient"
+
+
+def test_samples_are_verified_at_their_own_temperature(args):
+    logits = _logits().requires_grad_(True)
+    batch = _batch("importance_sampling", [])
+    batch["draw_temperature"] = [[0.7] * 8, [1.0] * 8, [1.0] * 6]
+    hot = _honest(args, batch, logits.detach())
+    batch["target_tokens"] = [hot[0], hot[1], batch["target_tokens"][2]]
+    _, log = loss_hub.get_loss_function(args, "importance_sampling")(args, batch, logits, None)
+    gates = {int(o["sample_index"]): o["gate"].tolist() for o in log["per_datum"]}
+    assert gates[0][3:5] == [8.0, 8.0], "drawn at 0.7, verified at 0.7"
+    # the gate scaled datum 0's logits by 1/0.7: its picks equal a direct draw at that temperature
+    rows = logits.detach()[0, SHAPES[0][0] - SHAPES[0][1] - 1:SHAPES[0][0] - 1]
+    direct = rg.gate_rows(rows, torch.tensor(batch["draw_keys"][0]), torch.tensor(hot[0]),
+                          torch.ones(8, dtype=torch.bool), vocab_start=0, n_valid=VOCAB, temperature=0.7)
+    assert direct["vstar"].tolist() == hot[0]
