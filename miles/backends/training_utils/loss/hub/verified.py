@@ -17,9 +17,8 @@ import torch
 
 from miles.backends.training_utils.loss.hub import reliquary_gate as rg
 from miles.backends.training_utils.loss.hub import tinker_losses as tl
-from miles.tinker.core.types import VERIFIED_LOSS_FNS
+from miles.tinker.core.types import SUBSTITUTED_LOSS_FNS, VERIFIED_LOSS_FNS
 
-# the built-in losses that carry a sampling logprob, so a substituted position can take ratio 1
 VERIFIABLE_LOSSES = VERIFIED_LOSS_FNS
 
 
@@ -28,9 +27,10 @@ def has_drawn_positions(batch) -> bool:
     return bool(masks) and any(any(float(v) > 0 for v in mask) for mask in masks)
 
 
-def verified(inner):
+def verified(inner, *, substitute: bool = True):
     """``inner`` (a built-in Tinker loss) behind the verification; a batch without drawn positions goes straight
-    through."""
+    through. ``substitute`` False (cross_entropy): the targets stay the miner's, only rejected rows are dropped (the
+    weights of the SDK's custom-loss backward are the client's gradient on those very tokens)."""
 
     def loss_function(args, batch, logits, sum_of_sample_mean):
         if not has_drawn_positions(batch):
@@ -43,16 +43,17 @@ def verified(inner):
         verdicts = [(True, *v[1:]) if not bool(d.any()) else v for v, d in zip(verdicts, drawn, strict=True)]
         substituted = [d & ~out["match"] for d, out in zip(drawn, per, strict=True)]
         local_substituted = tl._local_response_values(
-            args, batch, [s.to(torch.float32) for s in substituted])
+            args, batch, [s.to(torch.float32) for s in substituted]) if substitute else None
 
         checked = dict(batch)
-        checked["target_tokens"] = [out["vstar"].tolist() for out in per]
-        checked["rollout_log_probs"] = [
-            torch.where(s.to(device=torch.as_tensor(lp).device) > 0,
-                        torch.full_like(torch.as_tensor(lp, dtype=torch.float32), float("nan")),
-                        torch.as_tensor(lp, dtype=torch.float32))
-            for lp, s in zip(batch["rollout_log_probs"], local_substituted, strict=True)
-        ]
+        if substitute:
+            checked["target_tokens"] = [out["vstar"].tolist() for out in per]
+            checked["rollout_log_probs"] = [
+                torch.where(s.to(device=torch.as_tensor(lp).device) > 0,
+                            torch.full_like(torch.as_tensor(lp, dtype=torch.float32), float("nan")),
+                            torch.as_tensor(lp, dtype=torch.float32))
+                for lp, s in zip(batch["rollout_log_probs"], local_substituted, strict=True)
+            ]
         checked["loss_masks"] = [
             mask if verdict[0] else torch.zeros_like(torch.as_tensor(mask))
             for mask, verdict in zip(batch["loss_masks"], verdicts, strict=True)

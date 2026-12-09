@@ -49,6 +49,7 @@ def _batch(loss_fn: str, logits_rows: list[torch.Tensor]):
         "advantages": [(torch.rand(r, generator=g) + 0.5).tolist() for _, r in SHAPES],
         "rollout_log_probs": [torch.rand(r, generator=g) * -2 - 1 for _, r in SHAPES],
         "loss_masks": [torch.ones(r) for _, r in SHAPES],
+        "loss_weights": [[1.0] * r for _, r in SHAPES],
         "sample_indices": list(range(len(SHAPES))),
         "dynamic_global_batch_size": len(SHAPES),
         "draw_keys": [torch.randint(1, 2**62, (r,), generator=g).tolist() for _, r in SHAPES],
@@ -73,7 +74,8 @@ def _honest(args, batch, logits):
 def test_built_in_losses_are_wrapped():
     for name in VERIFIABLE_LOSSES:
         assert loss_hub.get_loss_function(None, name).__name__ == f"verified_{name}_loss_function"
-    assert loss_hub.get_loss_function(None, "cross_entropy") is tl.TINKER_LOSS_FUNCTIONS["cross_entropy"]
+    assert "cross_entropy" in VERIFIABLE_LOSSES
+    assert loss_hub.get_loss_function(None, "reliquary_gate") is tl.TINKER_LOSS_FUNCTIONS["reliquary_gate"]
 
 
 @pytest.mark.parametrize("loss_fn", VERIFIABLE_LOSSES)
@@ -150,3 +152,34 @@ def test_samples_are_verified_at_their_own_temperature(args):
     direct = rg.gate_rows(rows, torch.tensor(batch["draw_keys"][0]), torch.tensor(hot[0]),
                           torch.ones(8, dtype=torch.bool), vocab_start=0, n_valid=VOCAB, temperature=0.7)
     assert direct["vstar"].tolist() == hot[0]
+
+
+def test_custom_loss_backward_drops_rejected_rows_without_substituting(args):
+    """forward_backward_custom's second pass: cross_entropy, weights = the client's gradient on the miner's tokens."""
+    logits = _logits().requires_grad_(True)
+    batch = _batch("cross_entropy", [])
+    batch["loss_weights"] = [[1.0] * r for _, r in SHAPES]
+    honest = _honest(args, batch, logits.detach())
+    one_off = list(honest[0])
+    one_off[2] = (one_off[2] + 1) % VOCAB
+    far = [(t + VOCAB // 2) % VOCAB for t in honest[1]]
+    batch["target_tokens"] = [one_off, far, batch["target_tokens"][2]]
+
+    seen = {}
+    real = tl._target_logprobs
+
+    def spy(a, b, lg):
+        seen["targets"] = [list(t) for t in b["target_tokens"]]
+        return real(a, b, lg)
+
+    tl._target_logprobs, saved = spy, tl._target_logprobs
+    try:
+        loss, log = loss_hub.get_loss_function(args, "cross_entropy")(args, batch, logits, None)
+    finally:
+        tl._target_logprobs = saved
+    assert seen["targets"][0] == one_off, "no substitution: the client's gradient is on the miner's tokens"
+    gates = {int(o["sample_index"]): o["gate"].tolist() for o in log["per_datum"]}
+    assert gates[1][0] == 0.0
+    loss.backward()
+    start = SHAPES[0][0]
+    assert logits.grad[0, start:start + SHAPES[1][0]].abs().sum().item() == 0.0

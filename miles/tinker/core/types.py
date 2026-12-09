@@ -42,8 +42,11 @@ LOSS_INPUT_KEYS = {
 # loss inputs kept as int64 (a Gumbel key is a full 64-bit integer; float would lose its bits)
 INTEGER_LOSS_INPUTS = ("draw_keys", "group_ids")
 
-# the built-in losses verified in the forward when they train miner samples (Tinker mode, ``verify_samples``)
-VERIFIED_LOSS_FNS = ("importance_sampling", "ppo", "cispo", "dro", "gspo")
+# the losses verified in the forward when they train miner samples (Tinker mode, ``verify_samples``): the RL losses
+# substitute v*; cross_entropy (SFT, and the backward pass of the SDK's forward_backward_custom, whose weights are the
+# client's gradient on the miner's tokens) only drops rejected rows
+SUBSTITUTED_LOSS_FNS = ("importance_sampling", "ppo", "cispo", "dro", "gspo")
+VERIFIED_LOSS_FNS = (*SUBSTITUTED_LOSS_FNS, "cross_entropy")
 
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
