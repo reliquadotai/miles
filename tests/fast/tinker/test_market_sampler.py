@@ -94,7 +94,7 @@ async def test_sampled_by_the_market_then_verified_in_training(gateway):
     sent = service.backend.named("forward_backward")[0]["slot_datums"][0][1]
     assert sent["draw_mask"] == [0, 1, 1, 1]
     assert sent["draw_keys"][1:] == _keys(job["nonce"], 1, 3), "the gateway's own keys, rollout 1"
-    assert service.samples.match("tenant", tokens)[0].meta == {"miner": "5Miner", "job_id": job["job_id"]}
+    assert service.samples.match("tenant", tokens)[0].meta == {"miner": "5Miner", "job_id": job["job_id"], "index": 1}
 
 
 async def test_a_failed_job_fails_the_sample(tmp_path):

@@ -135,7 +135,7 @@ class MarketBackend:
             sequences.append({"tokens": tokens, "logprobs": list(seq["logprobs"]),
                               "stop_reason": seq["stop_reason"],
                               "draw_keys": self._draw_keys(nonce, index, len(tokens)),
-                              "draw_meta": {"miner": result["miner"], "job_id": job_id}})
+                              "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}})
         return {"sequences": sequences}
 
     async def forward_verdicts(self, take: Callable[[], list[dict]],
