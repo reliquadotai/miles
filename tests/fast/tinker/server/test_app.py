@@ -438,3 +438,21 @@ async def test_a_file_deleted_between_resolve_and_open_is_a_404(client, service,
 
     monkeypatch.setattr(service, "download_path", download_path)
     assert (await client.get("/api/v1/external_weights/token/adapter_config.json")).status_code == 404
+
+
+async def test_a_public_gateway_serves_its_customers_keys_only(service):
+    import hashlib
+
+    allowed = frozenset({hashlib.sha256(b"customer-key").hexdigest()})
+    transport = httpx.ASGITransport(app=build_app(service, allowed_keys=allowed))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+        assert (await http.post("/api/v1/create_session", json={}, headers=_headers("customer-key"))).status_code == 200
+        refused = await http.post("/api/v1/create_session", json={}, headers=_headers("someone-else"))
+        assert refused.status_code == 403 and "unknown API key" in refused.json()["error"]
+
+
+def test_the_allow_list_is_read_from_the_environment():
+    from miles.tinker.server.app import allowed_key_digests
+
+    assert allowed_key_digests({}) is None
+    assert allowed_key_digests({"RELIQUARY_TINKER_API_KEY_SHA256S": "AB, cd ,"}) == frozenset({"ab", "cd"})

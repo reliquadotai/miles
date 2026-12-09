@@ -1,6 +1,7 @@
 """Tinker SDK endpoints with JSON/protobuf translation and tenant authentication."""
 
 import asyncio
+import hashlib
 import json
 import os
 from contextlib import suppress
@@ -43,19 +44,36 @@ def _open_with_size(path: str):
     return handle, os.fstat(handle.fileno()).st_size
 
 
+API_KEY_SHA256S_ENV = "RELIQUARY_TINKER_API_KEY_SHA256S"
+
+
+def allowed_key_digests(env=os.environ) -> frozenset[str] | None:
+    """The sha256 of each API key this gateway serves (``RELIQUARY_TINKER_API_KEY_SHA256S``, comma-separated: a
+    Reliquary Tinker order's pod, public, serves its customer's keys only); None when unset (any key, the lab)."""
+    raw = str(env.get(API_KEY_SHA256S_ENV, "")).strip()
+    if not raw:
+        return None
+    return frozenset(d.strip().lower() for d in raw.split(",") if d.strip())
+
+
 def _tenant(request: Request) -> str:
-    """Require X-API-Key or a bearer token to establish the tenant identity."""
+    """Require X-API-Key or a bearer token to establish the tenant identity (and, with an allow list, one of its
+    keys)."""
     key = (
         request.headers.get("x-api-key")
         or (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
     )
     if not key:
         raise UserInputError("missing API key: send it in the X-API-Key header")
+    allowed = request.app.state.allowed_key_digests
+    if allowed is not None and hashlib.sha256(key.encode()).hexdigest() not in allowed:
+        raise OwnershipError("unknown API key")
     return key
 
 
-def build_app(service: TinkerService) -> FastAPI:
+def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = None) -> FastAPI:
     app = FastAPI()
+    app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
 
     @app.exception_handler(UserInputError)
     async def _user_error(request: Request, error: UserInputError):
