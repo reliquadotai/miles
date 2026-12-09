@@ -21,14 +21,23 @@ VOCAB = 64
 SHAPES = [(12, 8), (11, 8), (10, 6)]  # (total length, response length)
 
 
-@pytest.fixture
-def args(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": VOCAB}))
-    if not dist.is_initialized():
+@pytest.fixture(scope="module")
+def gloo():
+    """One-process gloo world for the TP collectives, torn down so later tests see no process group."""
+    owned = not dist.is_initialized()
+    if owned:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         init_gloo(0, 1, port=port)
+    yield
+    if owned:
+        dist.destroy_process_group()
+
+
+@pytest.fixture
+def args(tmp_path, gloo):
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": VOCAB}))
     trivial = GroupInfo(rank=0, size=1, group=None)
     tp = GroupInfo(rank=0, size=1, group=dist.new_group([0]))
     set_parallel_state(ParallelState(intra_dp=trivial, intra_dp_cp=trivial, cp=trivial, tp=tp, pp=trivial,
@@ -108,14 +117,15 @@ def test_honest_substituted_and_own_datums(args):
     assert vstar[1] == honest[1], "the substituted target is the trainer's pick"
     assert gates[2][0] == 1.0 and gates[2][3] == 0.0, "the customer's own datum is never refused"
 
-    # expected: importance sampling on v* targets, ratio 1 at the substituted position
+    # expected: importance sampling on v* targets; the miners' rows take ratio 1 (the training logprobs, never the
+    # sampler's), the customer's own row keeps its logprobs
     expected_batch = dict(batch, target_tokens=[honest[0], honest[1], own])
     log_probs = tl._target_logprobs(args, expected_batch, logits.detach())
     total = 0.0
     for i, (lp, sampling, adv) in enumerate(zip(log_probs, batch["rollout_log_probs"], batch["advantages"])):
         ratio = torch.exp(lp - sampling)
-        if i == 1:
-            ratio[3] = 1.0
+        if i in (0, 1):
+            ratio = torch.ones_like(ratio)
         keep = 1.0 if gates[i][0] else 0.0
         total = total - (ratio * torch.tensor(adv)).sum() * keep
     torch.testing.assert_close(loss.detach(), total)
@@ -183,3 +193,17 @@ def test_custom_loss_backward_drops_rejected_rows_without_substituting(args):
     loss.backward()
     start = SHAPES[0][0]
     assert logits.grad[0, start:start + SHAPES[1][0]].abs().sum().item() == 0.0
+
+
+def test_a_miners_logprobs_never_reach_the_loss(args):
+    """Lying logprobs on honest tokens change nothing: the loss reads the training forward's logprobs."""
+    logits = _logits().requires_grad_(True)
+    batch = _batch("ppo", [])
+    honest = _honest(args, batch, logits.detach())
+    batch["target_tokens"] = [honest[0], honest[1], batch["target_tokens"][2]]
+    fn = loss_hub.get_loss_function(args, "ppo")
+    loss, _ = fn(args, batch, logits, None)
+    lying = dict(batch, rollout_log_probs=[torch.full_like(lp, -10.0) for lp in batch["rollout_log_probs"][:2]]
+                 + [batch["rollout_log_probs"][2]])
+    lied, _ = fn(args, lying, logits.detach().requires_grad_(True), None)
+    torch.testing.assert_close(lied, loss.detach())

@@ -4,8 +4,10 @@ The gateway marks the positions a miner drew (``draw_mask``, ``draw_keys``: the 
 the customer's datum is otherwise untouched. Before the customer's loss runs, on this forward's logits:
 
 * the draw (``reliquary_gate.gate_batch``) gives v* and the verdict of every datum with drawn positions;
-* a drawn position where v* is not the miner's token is substituted: the target becomes v*, and the sampling
-  logprob (the miner's token's) is replaced by NaN, which the losses read as "the policy itself, detached": ratio 1;
+* at every drawn position the sampling logprob is the training forward's own (NaN, which the losses read as "the
+  policy itself, detached": ratio 1), as in the hosted substitution loss: a miner's reported logprobs are never
+  trusted and never reach the loss. A drawn position where v* is not the miner's token is substituted: the target
+  becomes v*;
 * a rejected datum (match floor, gap tolerance, final-EOS gap) gets a zero loss mask: it trains nothing;
 * a datum with no drawn position (the customer's own tokens) is trained as given, never verified.
 
@@ -41,9 +43,8 @@ def verified(inner, *, substitute: bool = True):
                  for mask, out in zip(batch["draw_mask"], per, strict=True)]
         # a datum the miners did not sample is the customer's own: never refused
         verdicts = [(True, *v[1:]) if not bool(d.any()) else v for v, d in zip(verdicts, drawn, strict=True)]
-        substituted = [d & ~out["match"] for d, out in zip(drawn, per, strict=True)]
-        local_substituted = tl._local_response_values(
-            args, batch, [s.to(torch.float32) for s in substituted]) if substitute else None
+        local_drawn = tl._local_response_values(
+            args, batch, [d.to(torch.float32) for d in drawn]) if substitute else None
 
         checked = dict(batch)
         if substitute:
@@ -52,7 +53,7 @@ def verified(inner, *, substitute: bool = True):
                 torch.where(s.to(device=torch.as_tensor(lp).device) > 0,
                             torch.full_like(torch.as_tensor(lp, dtype=torch.float32), float("nan")),
                             torch.as_tensor(lp, dtype=torch.float32))
-                for lp, s in zip(batch["rollout_log_probs"], local_substituted, strict=True)
+                for lp, s in zip(batch["rollout_log_probs"], local_drawn, strict=True)
             ]
         checked["loss_masks"] = [
             mask if verdict[0] else torch.zeros_like(torch.as_tensor(mask))
