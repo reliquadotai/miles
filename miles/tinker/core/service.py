@@ -398,15 +398,20 @@ class TinkerService:
                 continue
             admitted = bool(output["gate"][0])
             gaps = output.get("gap") or []
+            stochastic, match = output.get("stochastic") or [], output.get("match") or []
             for m in matches:
-                span = gaps[m.target_start:m.target_start + m.length]
+                cut = slice(m.target_start, m.target_start + m.length)
+                span = gaps[cut]
                 max_gap = max(span, default=0.0)
+                stoch = [bool(s) for s in stochastic[cut]]
                 self.sample_verdicts.append({
                     "sample_id": m.sample_id,
                     "meta": m.meta,
                     "tokens": m.length,
                     "admitted": admitted,
                     "max_gap": float(max_gap),
+                    "n_stoch": sum(stoch),
+                    "m_stoch": sum(1 for s, hit in zip(stoch, match[cut]) if s and hit),
                     "substituted": sum(1 for g in span if g > 0),
                     "paid": admitted and max_gap <= self.config.pay_gap,
                 })

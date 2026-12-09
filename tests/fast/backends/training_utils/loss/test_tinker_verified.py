@@ -96,7 +96,7 @@ def test_no_drawn_position_is_the_plain_loss(args, loss_fn):
     loss, log = loss_hub.get_loss_function(args, loss_fn)(args, batch, logits, None)
     plain, plain_log = tl.TINKER_LOSS_FUNCTIONS[loss_fn](args, batch, logits, None)
     torch.testing.assert_close(loss, plain)
-    assert all("gate" not in out for out in log["per_datum"])
+    assert all("gate" not in out and "drawn" not in out for out in log["per_datum"])
 
 
 def test_honest_substituted_and_own_datums(args):
@@ -116,6 +116,8 @@ def test_honest_substituted_and_own_datums(args):
     assert gates[1][3:5] == [8.0, 7.0] and gates[1][5] > 0.0
     assert vstar[1] == honest[1], "the substituted target is the trainer's pick"
     assert gates[2][0] == 1.0 and gates[2][3] == 0.0, "the customer's own datum is never refused"
+    drawn = {int(o["sample_index"]): o["drawn"].tolist() for o in log["per_datum"]}
+    assert drawn == {0: [1.0] * 8, 1: [1.0] * 8, 2: [0.0] * 6}, "the customer sees which positions it trained on"
 
     # expected: importance sampling on v* targets; the miners' rows take ratio 1 (the training logprobs, never the
     # sampler's), the customer's own row keeps its logprobs

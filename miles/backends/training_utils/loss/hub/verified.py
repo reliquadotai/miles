@@ -11,7 +11,8 @@ the customer's datum is otherwise untouched. Before the customer's loss runs, on
 * a rejected datum (match floor, gap tolerance, final-EOS gap) gets a zero loss mask: it trains nothing;
 * a datum with no drawn position (the customer's own tokens) is trained as given, never verified.
 
-The verdicts come back per datum (``gate``, ``vstar``, ``gap``...), for the customer and for the miners' pay.
+The verdicts come back per datum (``drawn``, ``gate``, ``vstar``, ``match``, ``gap``...), for the customer and for the
+miners' pay: on drawn positions the loss is on-policy (ratio 1, no clipping), whatever the customer's loss config.
 """
 from __future__ import annotations
 
@@ -61,7 +62,16 @@ def verified(inner, *, substitute: bool = True):
         ]
         loss, log = inner(args, checked, logits, sum_of_sample_mean)
         rg.attach_gate_outputs(log, batch, per, verdicts)
+        _attach_drawn(log, batch)
         return loss, log
 
     loss_function.__name__ = f"verified_{getattr(inner, '__name__', 'loss')}"
     return loss_function
+
+
+def _attach_drawn(log: dict, batch) -> None:
+    """``drawn`` per datum: 1 where the position is a miner's draw (verified; ``match`` 0 there = substituted by
+    ``vstar``), 0 on the customer's own tokens. The customer sees exactly what it trained on."""
+    by_index = dict(zip((int(i) for i in batch["sample_indices"]), batch["draw_mask"]))
+    for output in log.get("per_datum") or []:
+        output["drawn"] = torch.as_tensor([float(v) for v in by_index[int(output["sample_index"])]])

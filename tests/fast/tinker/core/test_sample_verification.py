@@ -29,7 +29,10 @@ class DrawingBackend(FakeBackend):
             gap = [0.0] * d["target_len"]
             if i == 1:
                 gap[-1] = 5.0
-            out.append({"loss": 1.0, "logprobs": [0.0] * d["target_len"], "gap": gap,
+            stochastic = [0.0] + [1.0] * (d["target_len"] - 1)
+            match = [0.0 if g > 0 else 1.0 for g in gap]
+            out.append({"loss": 1.0, "logprobs": [0.0] * d["target_len"], "gap": gap, "stochastic": stochastic,
+                        "match": match,
                         "gate": [1.0, 0, 0, 3, 3 - (i == 1), 5.0 * (i == 1), -1, float(i == 1)]})
         return out
 
@@ -73,8 +76,9 @@ async def test_samples_are_marked_and_their_verdicts_recorded(service):
     verdicts = {v["sample_id"]: v for v in service.sample_verdicts}
     assert set(verdicts) == set(ids)
     assert verdicts[ids[0]] | {} == {"sample_id": ids[0], "meta": {"miner": "m1"}, "tokens": 3, "admitted": True,
-                                     "max_gap": 0.0, "substituted": 0, "paid": True}
+                                     "max_gap": 0.0, "n_stoch": 3, "m_stoch": 3, "substituted": 0, "paid": True}
     assert verdicts[ids[1]]["paid"] is False and verdicts[ids[1]]["max_gap"] == 5.0, "gap over pay_gap: unpaid"
+    assert (verdicts[ids[1]]["n_stoch"], verdicts[ids[1]]["m_stoch"]) == (3, 2)
 
 
 async def test_a_client_cannot_mark_positions_itself(service):
