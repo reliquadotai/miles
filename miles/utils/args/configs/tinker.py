@@ -25,3 +25,11 @@ class TinkerConfig(BaseConfig):
             "ingress; download URLs are built from it (default: the URL each request arrived at)"
         ),
     ] = None
+    tinker_market_url: A[
+        str | None,
+        Arg(
+            help="Reliquary Tinker mode: sample() is served by the miners of this tinker:<base> market (token in "
+            "RELIQUARY_TINKER_MARKET_TOKEN, nonce secret in RELIQUARY_TINKER_NONCE_SECRET); the samples are "
+            "verified when they come back in a training loss. Needs --tinker-public-url (miners fetch adapters there)"
+        ),
+    ] = None

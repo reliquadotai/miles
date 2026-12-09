@@ -14,6 +14,7 @@ from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
 from miles.tinker.full_training import FullTrainingBackend
+from miles.tinker.market_sampler import MarketBackend, drain, market_settings, mount_adapter_route
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
@@ -87,6 +88,7 @@ async def serve(args, *, disposer: Disposer):
         full_training=args.tinker_full_training,
         checkpoint_root=args.tinker_checkpoint_root,
         public_url=args.tinker_public_url,
+        verify_samples=args.tinker_market_url is not None,
         vocab_size=hf_config.vocab_size,
         exports_tinker_names=bool(lora_layout.tinker_name_renames),
         max_tokens_per_datum=max_tokens_per_datum,
@@ -120,18 +122,30 @@ async def serve(args, *, disposer: Disposer):
         await backend.pin_snapshot(None, None)
     else:
         backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size)
+    market = None
+    if args.tinker_market_url is not None:
+        assert not args.tinker_full_training, "Tinker mode serves LoRA training"
+        assert args.tinker_public_url, "Tinker mode needs --tinker-public-url: miners fetch adapters there"
+        token, secret = market_settings()
+        backend = market = MarketBackend(backend, market_url=args.tinker_market_url, token=token, secret=secret,
+                                         public_url=args.tinker_public_url)
     service = TinkerService(backend, config)
+    app = build_app(service)
+    if market is not None:
+        mount_adapter_route(app, market)
 
     server = uvicorn.Server(
-        uvicorn.Config(
-            build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
-        )
+        uvicorn.Config(app, host=args.tinker_server_host, port=args.tinker_server_port, log_level="info")
     )
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
+    if market is not None:
+        verdict_task = asyncio.create_task(market.forward_verdicts(drain(service.sample_verdicts)))
+        verdict_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
+            "verdict forwarding stopped: %s", task.exception()))
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
