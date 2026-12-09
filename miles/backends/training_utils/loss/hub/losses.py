@@ -481,7 +481,10 @@ def sft_loss_function(
 def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFunction:
     if loss_fn is not None:
         from miles.backends.training_utils.loss.hub.tinker_losses import TINKER_LOSS_FUNCTIONS
+        from miles.backends.training_utils.loss.hub.verified import VERIFIABLE_LOSSES, verified
 
+        if loss_fn in VERIFIABLE_LOSSES:
+            return verified(TINKER_LOSS_FUNCTIONS[loss_fn])
         return TINKER_LOSS_FUNCTIONS[loss_fn]
     match args.loss_type:
         case "score_centering":

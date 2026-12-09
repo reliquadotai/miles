@@ -147,18 +147,17 @@ def judge_groups(groups, tallies, admitted, *, group_floor: float = RL_GROUP_MAT
     return out
 
 
-def reliquary_gate_loss_function(args, batch, logits, sum_of_sample_mean):
-    """Miles Tinker loss. Datum inputs: ``draw_keys`` (int64), ``draw_mask`` (1 where the miner drew), ``advantages``,
-    ``logprobs`` (ignored: pi_old is the policy). Config: ``eos_ids`` ("a,b"), ``min_match`` (a client may only
-    raise the rollout floor), ``temperature``, ``terminal_check`` (0: no final-EOS test, episodes)."""
+def gate_batch(args, batch, logits, config) -> tuple[list[dict], list[tuple]]:
+    """Steps 1-2 of ``reliquary_gate``: the draw on this forward's logits and each datum's verdict.
+
+    Returns, per datum, full-length rows (``vstar``, ``gap``, ``stochastic``, ``match``, identical on every CP rank)
+    and ``(admitted, tally, max_gap, last_gap, n_substitute)``. Datum inputs: ``target_tokens`` (the miner's),
+    ``draw_keys``, ``draw_mask``. Config: ``temperature``, ``min_match``, ``eos_ids``, ``terminal_check``."""
     from miles.backends.training_utils.loss.hub import tinker_losses as tl
     from miles.backends.training_utils.loss.hub.gumbel_match import true_vocab_size
     from miles.backends.training_utils.loss.hub.logit_processors import get_responses
     from miles.backends.training_utils.parallel import get_parallel_state
 
-    config = batch.get("loss_fn_config") or {}
-    if config.get("replay"):
-        return _replay_loss(args, batch, logits)
     temperature = float(config.get("temperature", 1.0))
     floor = max(RL_ROLLOUT_MATCH_FLOOR, float(config.get("min_match", 0.0)))
     eos = {int(x) for x in str(config.get("eos_ids", "")).split(",") if x.strip()}
@@ -213,11 +212,26 @@ def reliquary_gate_loss_function(args, batch, logits, sum_of_sample_mean):
         max_gap, subs, last = rollout_suspects(out["gap"], out["vstar"], out["match"], drawn, stop_ids=eos)
         ok = rollout_verdict(tally, max_gap, last, ends_on_eos(targets, eos, config), rollout_floor=floor)
         verdicts.append((ok, tally, max_gap, last, len(subs)))
+    if parallel.cp.size <= 1:
+        for out, full, local in zip(per, miner_targets, local_targets, strict=True):
+            assert len(full) == len(local), "context parallel > 1 goes through the gathered path"
+    return per, verdicts
+
+
+def reliquary_gate_loss_function(args, batch, logits, sum_of_sample_mean):
+    """Miles Tinker loss. Datum inputs: ``draw_keys`` (int64), ``draw_mask`` (1 where the miner drew), ``advantages``,
+    ``logprobs`` (ignored: pi_old is the policy). Config: ``eos_ids`` ("a,b"), ``min_match`` (a client may only
+    raise the rollout floor), ``temperature``, ``terminal_check`` (0: no final-EOS test, episodes)."""
+    from miles.backends.training_utils.loss.hub import tinker_losses as tl
+
+    config = batch.get("loss_fn_config") or {}
+    if config.get("replay"):
+        return _replay_loss(args, batch, logits)
+    per, verdicts = gate_batch(args, batch, logits, config)
 
     # 3) substitution loss: score v*, ratio 1 (pi_old = the policy), refused rollouts contribute nothing
     substituted = dict(batch)
-    substituted["target_tokens"] = [out["vstar"].tolist() for out in per] if parallel.cp.size > 1 else [
-        list(full) for full in _full_vstar(per, miner_targets, local_targets)]
+    substituted["target_tokens"] = [out["vstar"].tolist() for out in per]
     log_probs = tl._target_logprobs(args, substituted, logits)
     per_datum_losses = []
     for log_prob, advantage, mask, verdict in zip(
@@ -228,6 +242,12 @@ def reliquary_gate_loss_function(args, batch, logits, sum_of_sample_mean):
         keep = 1.0 if verdict[0] else 0.0
         per_datum_losses.append(-(ratio * tl._as_tensor_like(advantage, log_prob) * mask).sum() * keep)
     loss, log = tl._sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+    attach_gate_outputs(log, batch, per, verdicts)
+    return loss, log
+
+
+def attach_gate_outputs(log: dict, batch, per: list[dict], verdicts: list[tuple]) -> None:
+    """The per-datum verification outputs (``GATE_FIELDS`` in ``gate``) next to the loss's own."""
     by_index = dict(zip((int(i) for i in batch["sample_indices"]), zip(per, verdicts)))
     for output in log.get("per_datum") or []:
         out, (ok, tally, max_gap, last, n_sub) = by_index[int(output["sample_index"])]
@@ -237,7 +257,6 @@ def reliquary_gate_loss_function(args, batch, logits, sum_of_sample_mean):
         output["stochastic"] = out["stochastic"].float().cpu()
         output["gate"] = torch.tensor([float(ok), *map(float, tally), max_gap, -1.0 if last is None else last,
                                        float(n_sub)])
-    return loss, log
 
 
 def _replay_loss(args, batch, logits):
@@ -257,10 +276,3 @@ def _replay_loss(args, batch, logits):
     for output in log.get("per_datum") or []:
         output["gate"] = torch.tensor([1.0, 0, 0, 0, 0, 0.0, -1.0, 0])
     return loss, log
-
-
-def _full_vstar(per, miner_targets, local_targets):
-    """CP 1: each rank holds whole responses; v* rows align with the full target list."""
-    for out, full, local in zip(per, miner_targets, local_targets, strict=True):
-        assert len(full) == len(local), "context parallel > 1 goes through the gathered path"
-        yield out["vstar"].tolist()

@@ -42,6 +42,9 @@ LOSS_INPUT_KEYS = {
 # loss inputs kept as int64 (a Gumbel key is a full 64-bit integer; float would lose its bits)
 INTEGER_LOSS_INPUTS = ("draw_keys", "group_ids")
 
+# the built-in losses verified in the forward when they train miner samples (Tinker mode, ``verify_samples``)
+VERIFIED_LOSS_FNS = ("importance_sampling", "ppo", "cispo", "dro", "gspo")
+
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
     "cross_entropy": ("weights",),
@@ -96,6 +99,12 @@ class GatewayConfig:
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
 
     full_training: bool = False
+    # Tinker mode: samples are registered at sample time and verified when they come back in a built-in loss
+    verify_samples: bool = False
+    sample_ttl_s: float = 3600.0
+    max_samples_per_tenant: int = 200_000
+    # a sample whose largest Gumbel gap is over this trains (substituted) but its miner is not paid (RL_SUBSTITUTE_GAP)
+    pay_gap: float = 3.0
 
     def __post_init__(self) -> None:
         if self.full_training and self.n_slots != 1:

@@ -3,6 +3,7 @@
 The trainer lock serializes trainer calls across dispatch, model creation, and lease expiry."""
 
 import asyncio
+import collections
 import logging
 import os
 import secrets
@@ -22,8 +23,10 @@ from miles.tinker.core.input_validation import (
     validate_seq_id,
 )
 from miles.tinker.core.model_queue import ModelRequestQueue
+from miles.tinker.core.sample_registry import SampleRegistry
 from miles.tinker.core.scheduler import BarrierUnit, BatchUnit, RequestScheduler
 from miles.tinker.core.types import (
+    VERIFIED_LOSS_FNS,
     Command,
     CommandOp,
     GatewayConfig,
@@ -102,6 +105,13 @@ class TinkerService:
         self._downloads: dict[str, _Download] = {}
         # the token handed out per checkpoint commit, so repeated requests reuse it; a replaced one lives to its expiry
         self._download_tokens: dict[tuple[str, str, str], str] = {}
+        # Tinker mode: miner samples, found again in training datums by content; their verdicts, for pay
+        self.samples = (
+            SampleRegistry(ttl_s=config.sample_ttl_s, max_per_tenant=config.max_samples_per_tenant)
+            if config.verify_samples
+            else None
+        )
+        self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
 
     async def run(self) -> None:
         await self._expire_checkpoints()
@@ -352,6 +362,8 @@ class TinkerService:
                 validate_batch_payload(op, payload, self.config)
             except UserInputError as error:
                 validation_error = str(error)
+        if validation_error is None and op == CommandOp.FORWARD_BACKWARD:
+            self._mark_drawn_positions(tenant, payload)
         model_queue.submit(
             Command(
                 model_id=model_id,
@@ -365,6 +377,38 @@ class TinkerService:
         )
         self._wake.set()
         return future.request_id
+
+    def _mark_drawn_positions(self, tenant: str, payload: dict) -> None:
+        """Tinker mode: every datum of a verified loss gets ``draw_keys``/``draw_mask`` from the sample registry (zero
+        where no miner sample matched); a client's own values are replaced, so only the gateway decides what is
+        verified and paid."""
+        if self.samples is None or payload.get("loss_fn") not in VERIFIED_LOSS_FNS:
+            return
+        for datum in payload["datums"]:
+            keys, mask, matches = self.samples.draw_inputs(tenant, datum["tokens"])
+            datum["draw_keys"], datum["draw_mask"] = keys, mask
+            datum["sample_matches"] = matches
+
+    def _record_sample_verdicts(self, refs, outputs) -> None:
+        """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""
+        for ref, output in zip(refs, outputs, strict=True):
+            matches = ref.datum.get("sample_matches")
+            if not matches or "gate" not in output:
+                continue
+            admitted = bool(output["gate"][0])
+            gaps = output.get("gap") or []
+            for m in matches:
+                span = gaps[m.target_start:m.target_start + m.length]
+                max_gap = max(span, default=0.0)
+                self.sample_verdicts.append({
+                    "sample_id": m.sample_id,
+                    "meta": m.meta,
+                    "tokens": m.length,
+                    "admitted": admitted,
+                    "max_gap": float(max_gap),
+                    "substituted": sum(1 for g in span if g > 0),
+                    "paid": admitted and max_gap <= self.config.pay_gap,
+                })
 
     def retrieve_future(self, tenant: str, request_id: str) -> RequestFuture | None:
         return self.futures.get(request_id, tenant)
@@ -387,6 +431,8 @@ class TinkerService:
             return
 
         assert len(outputs) == len(refs), f"unit returned {len(outputs)} outputs for {len(refs)} datums"
+        if self.samples is not None and batch.op == CommandOp.FORWARD_BACKWARD:
+            self._record_sample_verdicts(refs, outputs)
         for ref, output in zip(refs, outputs, strict=True):
             request = ref.request
             if request.record_output(ref.local_index, output):
@@ -852,7 +898,7 @@ class TinkerService:
         )
         future = self.futures.create(model_path or "base", tenant)
         sequence_ids = [f"seq-{uuid.uuid4().hex}" for _ in range(payload.get("num_samples", 1))]
-        task = asyncio.create_task(self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path))
+        task = asyncio.create_task(self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path, tenant))
         session_id = sampling_session.session_id if sampling_session is not None else None
         self._sample_tasks[future.request_id] = (task, session_id)
         task.add_done_callback(lambda _t, rid=future.request_id: self._sample_tasks.pop(rid, None))
@@ -868,6 +914,7 @@ class TinkerService:
         payload: dict,
         lora_name: str | None,
         lora_path: str | None = None,
+        tenant: str | None = None,
     ) -> None:
         try:
             result = await self.backend.sample(payload, lora_name, lora_path)
@@ -881,7 +928,16 @@ class TinkerService:
             else:
                 for sequence_id, sequence in zip(sequence_ids, result["sequences"], strict=True):
                     sequence["sequence_id"] = sequence_id
+                    self._register_sample(tenant, sequence_id, payload, sequence)
                 self.futures.resolve(request_id, {"op": "sample", **result})
+
+    def _register_sample(self, tenant: str | None, sequence_id: str, payload: dict, sequence: dict) -> None:
+        """A sequence the sampler drew under the forced draw (it returns one ``draw_keys`` entry per token)."""
+        keys = sequence.pop("draw_keys", None)
+        if self.samples is None or keys is None or tenant is None:
+            return
+        self.samples.register(tenant, sequence_id, payload["prompt_tokens"], sequence["tokens"], keys,
+                              sequence.pop("draw_meta", None))
 
     def cancel(self, tenant: str, request_id: str) -> None:
         """Cancel an in-flight sampling future; training commands have no
