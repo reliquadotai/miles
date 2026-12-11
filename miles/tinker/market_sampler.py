@@ -71,7 +71,11 @@ class MarketBackend:
         self.public_url = public_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
         self._secret = secret
-        self._http = http or httpx.AsyncClient(timeout=RESULT_POLL_S + 30)
+        # Every sample call holds a connection for its long-poll: an RL step's thousands of calls must never wait
+        # for a pooled one (httpx's default 100 connections and pool timeout failed them, "market unreachable").
+        self._http = http or httpx.AsyncClient(
+            timeout=httpx.Timeout(RESULT_POLL_S + 30, pool=None),
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=512))
         self.sample_timeout_s = sample_timeout_s
         self._draw_keys = draw_keys
         self._now = now
