@@ -42,6 +42,7 @@ from miles.tinker.core.types import (
 )
 from miles.tinker.core.utils import (
     build_parametrization_fields,
+    market_model_id,
     parse_tinker_path,
     read_checkpoint_metadata,
     resolve_checkpoint_dir,
@@ -519,7 +520,8 @@ class TinkerService:
             return [await self._gateway_save(record, payload["kind"])]
         else:
             raise UserInputError(f"unknown barrier op {barrier.op!r}")
-        if "error" not in outcome:
+        # a save with a TTL may expire before the delivery: it never holds the model's last state
+        if "error" not in outcome and payload.get("ttl_seconds") is None:
             self._mark_saved(record)
         return [outcome]
 
@@ -584,7 +586,8 @@ class TinkerService:
 
     async def final_save(self) -> list[str]:
         """Stop training, then save each live model as ``final`` unless its latest save holds its last state.
-        Returns every live model's id (saved or already current); raises FinalSaveError if any save failed."""
+        Returns every live model's id (saved or already current) as the market's index keys it; raises
+        FinalSaveError if any save failed."""
         self.stopped = True
         # commands parked for a seq id submit now refuses would never run
         for record in self.models.values():
@@ -598,7 +601,7 @@ class TinkerService:
         failures = [f"{model_id}: {future.error}" for model_id, future in queued if future.state != DONE]
         if failures:
             raise FinalSaveError("final save failed for " + "; ".join(failures))
-        return [model_id for model_id, _ in queued]
+        return [market_model_id(model_id) for model_id, _ in queued]
 
     async def _gateway_save(self, record: ModelRecord, kind: str) -> dict:
         """``auto/<step>`` or ``auto/final`` (kind auto: customers cannot write it, so no customer save is ever
@@ -1000,6 +1003,8 @@ class TinkerService:
         async with self._expiry_lock:
             tinker_path, _, _, files = await asyncio.to_thread(self._owned_checkpoint, tenant, model_id, checkpoint_id)
             await asyncio.to_thread(self.expiry.set, tinker_path, files["commit_id"], ttl_seconds, time.time())
+            if ttl_seconds is not None and (record := self.models.get(model_id)) is not None:
+                record.saved_version = None  # that save may have held the last state: the final save runs
 
     async def delete_checkpoint(self, tenant: str, model_id: str, checkpoint_id: str) -> None:
         async with self._trainer_lock, self._expiry_lock:

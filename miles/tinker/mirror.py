@@ -19,13 +19,14 @@ import re
 
 import httpx
 
-from miles.tinker.core.types import MirrorError, UserInputError
+from miles.tinker.core.types import MirrorError
+from miles.tinker.core.utils import BUCKET_SEGMENT as _SEGMENT
+from miles.tinker.core.utils import bucket_segment
 
 PREFIX = "reliquary/tinker-checkpoints"
 PUT_ATTEMPTS = 2
 PUT_CONCURRENCY = 4
 CHUNK_BYTES = 8 << 20
-_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _TASK_IN_URL = re.compile(r"/rl/([a-z0-9][a-z0-9-]{0,62})/trainer/?$")
 
@@ -34,17 +35,6 @@ def task_id_from_market_url(market_url: str) -> str | None:
     """A pod's market is ``<front>/rl/<task_id>/trainer``."""
     match = _TASK_IN_URL.search(market_url)
     return match.group(1) if match else None
-
-
-def bucket_segment(value: str, sep: str, pattern: re.Pattern, mark: str = ".") -> str:
-    """``value`` as one key segment, ``sep`` written as a doubled ``mark``; a user error when that could be
-    ambiguous."""
-    if any(bad in value for bad in (mark * 2, mark + sep, sep + mark)):
-        raise UserInputError(f"{value!r} cannot be mirrored: {mark * 2!r} and {mark!r} next to {sep!r} are reserved")
-    out = value.replace(sep, mark * 2)
-    if out in (".", "..") or not pattern.fullmatch(out):
-        raise UserInputError(f"{value!r} cannot be mirrored: use letters, digits, '.', '_' or '-' (128 at most)")
-    return out
 
 
 def _error(reply: httpx.Response, what: str) -> MirrorError:

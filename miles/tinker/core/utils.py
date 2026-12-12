@@ -1,11 +1,32 @@
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 from miles.tinker.core.input_validation import validate_checkpoint_metadata, validate_checkpoint_segment
 from miles.tinker.core.types import GatewayConfig, ModelRecord, OwnershipError, UserInputError
+
+
+# a market bucket key segment (``miles.tinker.mirror``)
+BUCKET_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def bucket_segment(value: str, sep: str, pattern: re.Pattern, mark: str = ".") -> str:
+    """``value`` as one key segment, ``sep`` written as a doubled ``mark``; a user error when that could be
+    ambiguous."""
+    if any(bad in value for bad in (mark * 2, mark + sep, sep + mark)):
+        raise UserInputError(f"{value!r} cannot be mirrored: {mark * 2!r} and {mark!r} next to {sep!r} are reserved")
+    out = value.replace(sep, mark * 2)
+    if out in (".", "..") or not pattern.fullmatch(out):
+        raise UserInputError(f"{value!r} cannot be mirrored: use letters, digits, '.', '_' or '-' (128 at most)")
+    return out
+
+
+def market_model_id(model_id: str) -> str:
+    """A model id as the market's checkpoint index keys it (``session:train:0`` -> ``session..train..0``)."""
+    return bucket_segment(model_id, ":", BUCKET_SEGMENT)
 
 
 # auto: the gateway's automatic saves

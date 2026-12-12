@@ -358,3 +358,47 @@ async def test_final_save_fails_commands_parked_for_a_refused_seq_id(mirrored):
     future = await await_settled(service, "tenant", parked)
     assert future.state != DONE and "order has stopped" in future.error and future.error_category == "user"
     assert service.scheduler.model_queue(model_id).pending_by_seq == {}
+
+
+async def test_final_save_reports_the_market_model_ids(mirrored):
+    """The market's index keys models by their bucket segment (':' -> '..'), so the final-done list must too."""
+    service, _ = mirrored
+    source = await created_model(service)
+    steps = _Steps(service, source)
+    await steps.step()
+    saved = await steps.run("save_state", {"name": "x", "overwrite": False, "ttl_seconds": None})
+    # the SDK's load_weights creates a model under its own id, ``<session>:train:<seq>``
+    request_id, model_id = service.create_model_via_load("tenant", {
+        "session_id": service.models[source].session_id, "model_seq_id": 7, "base_model": None,
+        "path": saved.result["path"], "optimizer": False, "weights_access_token": None})
+    assert (await await_settled(service, "tenant", request_id)).state == DONE
+    assert ":" in model_id
+    await _Steps(service, model_id).step()
+    assert sorted(await service.final_save()) == sorted([source, model_id.replace(":", "..")])
+
+
+@pytest.mark.parametrize("save", [
+    ("save_weights_external", {"name": "x", "ttl_seconds": 3600, "age_encryption_recipients": []}),
+    ("save_state", {"name": "x", "overwrite": False, "ttl_seconds": 3600}),
+    ("save_weights_for_sampler", {"sampler_path": "x", "ttl_seconds": 3600}),
+])
+async def test_a_save_with_a_ttl_never_holds_the_last_state(mirrored, save):
+    """It may expire before the delivery: the final save still runs."""
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.step()
+    await steps.run(*save)
+    await service.final_save()
+    assert _uploads(mirror)[-1] == (model_id, "auto", "final")
+
+
+async def test_a_ttl_set_later_on_the_last_save_lets_the_final_save_run(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.step()
+    await steps.run("save_state", {"name": "x", "overwrite": False, "ttl_seconds": None})
+    await service.set_checkpoint_ttl("tenant", model_id, "weights/x", 3600)
+    await service.final_save()
+    assert _uploads(mirror)[-1] == (model_id, "auto", "final")
