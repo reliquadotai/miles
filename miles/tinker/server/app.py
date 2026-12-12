@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -76,6 +77,21 @@ def _tenant(request: Request) -> str:
 _FORWARDING_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip", "forwarded")
 
 
+INTERNAL_TOKEN_ENV = "RELIQUARY_TINKER_INTERNAL_TOKEN"
+
+
+def internal_token(env=os.environ) -> str | None:
+    """The pod wrapper's token for ``/internal/*`` (``RELIQUARY_TINKER_INTERNAL_TOKEN``); None disables those routes."""
+    return str(env.get(INTERNAL_TOKEN_ENV, "")).strip() or None
+
+
+def _from_the_wrapper(request: Request, token: str | None) -> bool:
+    if token is None:
+        return False
+    sent = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    return hmac.compare_digest(sent.encode(), token.encode()) and _from_this_host(request)
+
+
 def _from_this_host(request: Request) -> bool:
     if request.client is None or any(header in request.headers for header in _FORWARDING_HEADERS):
         return False
@@ -85,9 +101,13 @@ def _from_this_host(request: Request) -> bool:
         return False
 
 
-def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = None) -> FastAPI:
+def build_app(
+    service: TinkerService, *, allowed_keys: frozenset[str] | None = None, internal_token: str | None = None
+) -> FastAPI:
+    """``internal_token`` None: no wrapper token, the internal routes answer 403."""
     app = FastAPI()
     app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
+    app.state.internal_token = internal_token
 
     @app.exception_handler(UserInputError)
     async def _user_error(request: Request, error: UserInputError):
@@ -110,8 +130,8 @@ def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = N
     @app.post("/internal/final_save")
     async def final_save(request: Request):
         """The pod wrapper, once the order stopped: save every live model, then refuse training."""
-        if not _from_this_host(request):
-            return JSONResponse(status_code=403, content={"error": "loopback only"})
+        if not _from_the_wrapper(request, app.state.internal_token):
+            return JSONResponse(status_code=403, content={"error": "the pod wrapper's token, from this host only"})
         try:
             return {"model_ids": await service.final_save()}
         except FinalSaveError as error:

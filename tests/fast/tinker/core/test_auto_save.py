@@ -14,7 +14,7 @@ from miles.tinker.core.future import DONE
 from miles.tinker.core.service import AUTO_SAVE_EVERY_S, AUTO_SAVES_KEPT, TinkerService
 from miles.tinker.core.types import MirrorError, UserInputError
 from miles.tinker.core.utils import resolve_checkpoint_dir
-from miles.tinker.server.app import build_app
+from miles.tinker.server.app import build_app, internal_token
 
 
 async def _running(tmp_path, mirror=..., **config):
@@ -192,8 +192,10 @@ async def test_final_save_skips_a_model_whose_last_save_holds_its_last_step(mirr
     uploads = len(mirror.uploads)
 
     assert sorted(await service.final_save()) == sorted([held, stale])
-    assert _uploads(mirror)[uploads:] == [(stale, "external_weights", "final")]
-    assert _committed(service, stale, "external_weights", "final") is not None
+    assert _uploads(mirror)[uploads:] == [(stale, "auto", "final")]
+    # the final save's format: the official export where the family has it
+    assert sorted(_committed(service, stale, "auto", "final")["files"]) == [
+        "adapter_config.json", "adapter_model.safetensors"]
     # a second call (the wrapper's retry) saves nothing more and reports the same models
     assert sorted(await service.final_save()) == sorted([held, stale])
     assert len(mirror.uploads) == uploads + 1
@@ -205,7 +207,8 @@ async def test_final_save_uses_the_sampler_format_without_the_official_export(tm
         model_id = await created_model(service)
         await _Steps(service, model_id).step()
         assert await service.final_save() == [model_id]
-        assert _uploads(mirror) == [(model_id, "sampler_weights", "final")]
+        assert _uploads(mirror) == [(model_id, "auto", "final")]
+        assert service.backend.named("export_slot") and not service.backend.named("export_external")
     finally:
         await _stop(task)
 
@@ -219,7 +222,26 @@ async def test_a_failed_final_save_fails_the_call_and_is_retried(mirrored):
         await service.final_save()
     mirror.fail = None
     assert await service.final_save() == [model_id]
-    assert _uploads(mirror) == [(model_id, "external_weights", "final")]
+    assert _uploads(mirror) == [(model_id, "auto", "final")]
+
+
+async def test_the_final_save_never_touches_a_customer_save(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.step()
+    await steps.run("save_weights_external", {"name": "final", "ttl_seconds": None, "age_encryption_recipients": []})
+    await steps.run("save_weights_for_sampler", {"sampler_path": "final", "ttl_seconds": None})
+    customer = {k: _committed(service, model_id, k, "final")["commit_id"] for k in ("external_weights", "sampler_weights")}
+    for _ in range(3):
+        await steps.step()
+        await _due(service)
+    await steps.step()
+    assert await service.final_save() == [model_id]
+    assert _uploads(mirror)[-1] == (model_id, "auto", "final")
+    assert {k: _committed(service, model_id, k, "final")["commit_id"] for k in customer} == customer
+    assert not [d for d in mirror.deletes if d[2] == "final"], "retention never deletes a final save"
+    assert _committed(service, model_id, "auto", "final") is not None
 
 
 async def test_training_is_refused_after_the_final_save(mirrored):
@@ -253,20 +275,31 @@ async def test_training_is_refused_after_the_final_save(mirrored):
     assert urls["urls"]
 
 
-async def test_final_save_route_is_loopback_only(service):
+async def test_final_save_route_needs_the_wrappers_token_from_this_host(service):
     model_id = await created_model(service)
 
-    async def post(client=("127.0.0.1", 50000), headers=None):
-        transport = httpx.ASGITransport(app=build_app(service), client=client)
+    async def post(token="s3cret", client=("127.0.0.1", 50000), headers=None, configured="s3cret"):
+        app = build_app(service, internal_token=configured)
+        transport = httpx.ASGITransport(app=app, client=client)
+        auth = {"Authorization": f"Bearer {token}"} if token is not None else {}
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
-            return await http.post("/internal/final_save", headers=headers)
+            return await http.post("/internal/final_save", headers=auth | (headers or {}))
 
+    assert (await post(token=None)).status_code == 403
+    assert (await post(token="wrong")).status_code == 403
+    assert (await post(configured=None)).status_code == 403, "no token configured: the route is off"
+    assert (await post(token="", configured=None)).status_code == 403
     assert (await post(client=("203.0.113.5", 50000))).status_code == 403
     # the public tunnel connects from loopback too, and says so in its headers
     assert (await post(headers={"cf-connecting-ip": "203.0.113.5"})).status_code == 403
     assert (await post(headers={"x-forwarded-for": "203.0.113.5"})).status_code == 403
-    assert service.models[model_id], "a refused call stops nothing"
-    assert service.submit("tenant", "optim_step", {"model_id": model_id, "seq_id": 1, "adam_params": ADAM})
+    assert service.models[model_id] and not service.stopped, "a refused call stops nothing"
 
     reply = await post(client=("::1", 50000))
     assert reply.status_code == 200 and reply.json() == {"model_ids": [model_id]}
+
+
+def test_the_token_comes_from_the_environment():
+    assert internal_token({"RELIQUARY_TINKER_INTERNAL_TOKEN": " t "}) == "t"
+    assert internal_token({"RELIQUARY_TINKER_INTERNAL_TOKEN": ""}) is None
+    assert internal_token({}) is None

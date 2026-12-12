@@ -594,17 +594,16 @@ class TinkerService:
         return [model_id for model_id, _ in queued]
 
     async def _gateway_save(self, record: ModelRecord, kind: str) -> dict:
-        """``auto/<step>`` or the final save, in the final save's format: the official export where the family has
-        it, else the sampler format. Skipped when the latest save already holds the model's state."""
+        """``auto/<step>`` or ``auto/final`` (kind auto: customers cannot write it, so no customer save is ever
+        replaced), in the official export where the family has it, else the sampler format. Skipped when the latest
+        save already holds the model's state."""
         if kind == "auto":
-            current, name, ckpt_kind = record.optimizer_steps == record.saved_step, str(record.optimizer_steps), "auto"
+            current, name = record.optimizer_steps == record.saved_step, str(record.optimizer_steps)
         else:
             current, name = record.saved_version == record.weights_version, "final"
-            ckpt_kind = "external_weights" if self._exports_external() else "sampler_weights"
         if current:
             return {"op": "gateway_save", "skipped": True}
-        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, ckpt_kind, name)
-        root = os.path.dirname(path)
+        root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "auto", name))
         fields = dict(
             slot=record.slot,
             root=root,
@@ -616,11 +615,9 @@ class TinkerService:
             written = await self.backend.export_external(**fields, age_encryption_recipients=[])
         else:
             written = await self.backend.export_slot(**fields)
-        tinker_path = f"tinker://{record.model_id}/{ckpt_kind}/{name}"
-        # a customer's own "final" is replaced (restored if the mirror fails)
-        if failure := await self._commit_and_mirror(
-            record, tinker_path, root, name, written, None, overwrite=os.path.lexists(path)
-        ):
+        tinker_path = f"tinker://{record.model_id}/auto/{name}"
+        # a final save after a failed one: the earlier commit was deleted, so the name is free
+        if failure := await self._commit_and_mirror(record, tinker_path, root, name, written, None, overwrite=False):
             return failure
         await self._set_expiry_after_commit(tinker_path, written.commit_id, None)
         self._mark_saved(record)
@@ -634,7 +631,8 @@ class TinkerService:
 
     async def _prune_auto_saves(self, record: ModelRecord) -> None:
         """Delete all but the latest AUTO_SAVES_KEPT automatic saves, as a customer's delete does; requires the
-        trainer lock. A failed delete stays listed and is retried after the next automatic save."""
+        trainer lock. A failed delete stays listed and is retried after the next automatic save. ``auto/final`` is
+        never listed, so never deleted."""
         while len(record.auto_saves) > AUTO_SAVES_KEPT:
             name = str(record.auto_saves[0])
             tinker_path = f"tinker://{record.model_id}/auto/{name}"
