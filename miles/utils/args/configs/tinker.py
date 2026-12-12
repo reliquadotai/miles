@@ -33,3 +33,10 @@ class TinkerConfig(BaseConfig):
             "verified when they come back in a training loss. Needs --tinker-public-url (miners fetch adapters there)"
         ),
     ] = None
+    tinker_task_id: A[
+        str | None,
+        Arg(
+            help="Reliquary Tinker mode: the order whose bucket prefix named saves are mirrored to (default: read "
+            "from --tinker-market-url, <front>/rl/<task_id>/trainer)"
+        ),
+    ] = None

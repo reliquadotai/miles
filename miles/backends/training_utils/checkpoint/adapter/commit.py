@@ -250,6 +250,23 @@ def delete_unreferenced_adapter_dirs(root: Path, name: str | None = None, *, kee
             _rmtree(entry)
 
 
+def restore_retired_adapter_dir(root: Path, name: str, commit_id: str) -> bool:
+    """Point ``<name>`` back at a commit an overwrite retired, before its ``.deleting`` dir is removed; False when it
+    is gone. The caller holds back ``delete_retired_adapter_dirs`` until this returns."""
+    _assert_user_name(name)
+    root = Path(root)
+    physical = _physical_dir(root, name, commit_id)
+    retired = physical.with_name(physical.name + _DELETING_SUFFIX)
+    if not retired.is_dir():
+        return False
+    os.replace(retired, physical)
+    staging_link = root / f"{physical.name}{_STAGING_SUFFIX}"
+    staging_link.symlink_to(physical.name)
+    os.replace(staging_link, root / name)
+    _fsync(root)
+    return True
+
+
 def _retire(path: Path) -> None:
     try:
         os.replace(path, path.with_name(path.name + _DELETING_SUFFIX))

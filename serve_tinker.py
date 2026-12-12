@@ -15,8 +15,9 @@ from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
 from miles.tinker.full_training import FullTrainingBackend
 from miles.tinker.market_sampler import MarketBackend, drain, market_settings, mount_adapter_route
+from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
-from miles.tinker.server.app import build_app
+from miles.tinker.server.app import build_app, internal_token
 from miles.tinker.server.encoding import assert_installed_sdk_version
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
@@ -122,15 +123,19 @@ async def serve(args, *, disposer: Disposer):
         await backend.pin_snapshot(None, None)
     else:
         backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size)
-    market = None
+    market = mirror = None
     if args.tinker_market_url is not None:
         assert not args.tinker_full_training, "Tinker mode serves LoRA training"
         assert args.tinker_public_url, "Tinker mode needs --tinker-public-url: miners fetch adapters there"
         token, secret = market_settings()
         backend = market = MarketBackend(backend, market_url=args.tinker_market_url, token=token, secret=secret,
                                          public_url=args.tinker_public_url)
-    service = TinkerService(backend, config)
-    app = build_app(service)
+        # named saves are acknowledged once in the order's bucket (the market grants the URLs)
+        task_id = args.tinker_task_id or task_id_from_market_url(args.tinker_market_url)
+        assert task_id, "Tinker mode needs --tinker-task-id (or a market URL ending in /rl/<task_id>/trainer)"
+        mirror = CheckpointMirror(args.tinker_market_url, token, task_id=task_id)
+    service = TinkerService(backend, config, mirror=mirror)
+    app = build_app(service, internal_token=internal_token())
     if market is not None:
         mount_adapter_route(app, market)
 

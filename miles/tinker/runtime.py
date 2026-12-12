@@ -19,6 +19,7 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     format_sglang_lora_name,
     lock_checkpoint_root,
     resolve_adapter_dir,
+    restore_retired_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
@@ -80,6 +81,10 @@ def _build_train_data(slot_datums: list) -> dict:
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
     """The gateway is the committer of every adapter dir under its checkpoint root."""
     commit_adapter_dir(Path(root), name, written, overwrite=overwrite)
+
+
+def restore_retired_adapter(root: str, name: str, commit_id: str) -> bool:
+    return restore_retired_adapter_dir(Path(root), name, commit_id)
 
 
 def delete_retired_adapters(root: str) -> None:
@@ -345,6 +350,7 @@ class MilesBackend:
 
     commit_adapter = staticmethod(commit_adapter)
     delete_retired_adapters = staticmethod(delete_retired_adapters)
+    restore_retired_adapter = staticmethod(restore_retired_adapter)
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)
