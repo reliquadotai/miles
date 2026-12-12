@@ -1,0 +1,272 @@
+"""Automatic saves every 30 minutes of training, and the final save when the order stops."""
+
+import asyncio
+import time
+from contextlib import suppress
+
+import httpx
+import pytest
+from tests.fast.tinker.core.test_service_mirror import FakeMirror
+from tests.fast.tinker.harness import ADAM, FakeBackend, await_settled, created_model, datum, fb_payload, make_config
+
+from miles.tinker.core import service as service_module
+from miles.tinker.core.future import DONE
+from miles.tinker.core.service import AUTO_SAVE_EVERY_S, AUTO_SAVES_KEPT, TinkerService
+from miles.tinker.core.types import MirrorError, UserInputError
+from miles.tinker.core.utils import resolve_checkpoint_dir
+from miles.tinker.server.app import build_app
+
+
+async def _running(tmp_path, mirror=..., **config):
+    mirror = FakeMirror() if mirror is ... else mirror
+    service = TinkerService(FakeBackend(), make_config(tmp_path, **config), mirror=mirror)
+    return service, mirror, asyncio.create_task(service.run())
+
+
+async def _stop(task):
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
+@pytest.fixture
+async def mirrored(tmp_path):
+    service, mirror, task = await _running(tmp_path)
+    try:
+        yield service, mirror
+    finally:
+        await _stop(task)
+
+
+class _Steps:
+    """Seq ids for one model's commands."""
+
+    def __init__(self, service, model_id):
+        self.service, self.model_id, self.seq = service, model_id, 0
+
+    async def run(self, op, payload):
+        self.seq += 1
+        request_id = self.service.submit("tenant", op, payload | {"model_id": self.model_id, "seq_id": self.seq})
+        future = await await_settled(self.service, "tenant", request_id)
+        assert future.state == DONE, future.error
+        return future
+
+    async def step(self):
+        await self.run("forward_backward", fb_payload(self.model_id, 0, [datum()]))
+        await self.run("optim_step", {"adam_params": ADAM})
+
+
+async def _due(service, after_s=AUTO_SAVE_EVERY_S):
+    """Queue the automatic saves due ``after_s`` from now; wait for them."""
+    futures = service._queue_due_auto_saves(time.monotonic() + after_s)
+    for future in futures:
+        await asyncio.wait_for(future.settled.wait(), 2)
+        assert future.state == DONE, future.error
+    return futures
+
+
+def _committed(service, model_id, kind, name):
+    path = resolve_checkpoint_dir(service.config.checkpoint_root, model_id, kind, name)
+    return service.backend.resolve_checkpoint_files(str(path.rsplit("/", 1)[0]), name, None)
+
+
+def _uploads(mirror):
+    return [(u["model_id"], u["kind"], u["name"]) for u in mirror.uploads]
+
+
+async def test_an_auto_save_every_1800_s_only_after_a_step(mirrored):
+    service, mirror = mirrored
+    assert AUTO_SAVE_EVERY_S == 1800.0
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+
+    assert await _due(service) == [], "no optimizer step since its creation"
+    await steps.step()
+    assert await _due(service, AUTO_SAVE_EVERY_S - 5) == [], "the clock runs from the model's creation"
+    assert len(await _due(service)) == 1
+    assert _uploads(mirror) == [(model_id, "auto", "1")]
+    # the same format as the final save: the official export where the family has it
+    assert sorted(_committed(service, model_id, "auto", "1")["files"]) == [
+        "adapter_config.json", "adapter_model.safetensors"]
+    assert await _due(service) == [], "no optimizer step since the last save"
+
+    await steps.step()
+    await steps.step()
+    # a customer's named save restarts the clock and holds step 3
+    await steps.run("save_weights_external", {"name": "mine", "ttl_seconds": None, "age_encryption_recipients": []})
+    assert await _due(service) == []
+    await steps.step()
+    assert await _due(service, AUTO_SAVE_EVERY_S - 5) == [], "30 minutes from the customer's save"
+    assert len(await _due(service)) == 1
+    assert _uploads(mirror)[-1] == (model_id, "auto", "4")
+
+
+async def test_auto_saves_use_the_sampler_format_without_the_official_export(tmp_path):
+    service, mirror, task = await _running(tmp_path, exports_tinker_names=False)
+    try:
+        model_id = await created_model(service)
+        await _Steps(service, model_id).step()
+        await _due(service)
+        assert _uploads(mirror) == [(model_id, "auto", "1")]
+        assert service.backend.named("export_slot") and not service.backend.named("export_external")
+    finally:
+        await _stop(task)
+
+
+async def test_auto_saves_are_off_without_a_mirror(tmp_path):
+    service, _, task = await _running(tmp_path, mirror=None)
+    try:
+        model_id = await created_model(service)
+        await _Steps(service, model_id).step()
+        assert await _due(service) == []
+    finally:
+        await _stop(task)
+
+
+async def test_the_auto_saver_runs_on_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module, "AUTO_SAVE_EVERY_S", 0.0)
+    monkeypatch.setattr(service_module, "_AUTO_SAVE_CHECK_S", 0.01)
+    service, mirror, task = await _running(tmp_path)
+    try:
+        model_id = await created_model(service)
+        await _Steps(service, model_id).step()
+        for _ in range(200):
+            if mirror.uploads:
+                break
+            await asyncio.sleep(0.01)
+        assert _uploads(mirror) == [(model_id, "auto", "1")]
+    finally:
+        await _stop(task)
+
+
+async def test_only_two_auto_saves_kept(mirrored):
+    service, mirror = mirrored
+    assert AUTO_SAVES_KEPT == 2
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.run("save_state", {"name": "1", "overwrite": False, "ttl_seconds": None})
+    for _ in range(3):
+        await steps.step()
+        await _due(service)
+    assert [n for _, k, n in _uploads(mirror) if k == "auto"] == ["1", "2", "3"]
+    assert mirror.deletes == [(model_id, "auto", "1")]
+    assert _committed(service, model_id, "auto", "1") is None
+    assert _committed(service, model_id, "auto", "2") is not None
+    assert _committed(service, model_id, "auto", "3") is not None
+    assert _committed(service, model_id, "weights", "1") is not None, "a customer's save is never touched"
+
+    # a failed delete keeps the old save; the next automatic save retries it
+    real_delete = mirror.delete
+
+    async def down(*args):
+        raise MirrorError("down")
+
+    mirror.delete = down
+    await steps.step()
+    await _due(service)
+    assert _committed(service, model_id, "auto", "2") is not None
+    mirror.delete = real_delete
+    await steps.step()
+    await _due(service)
+    assert mirror.deletes[-2:] == [(model_id, "auto", "2"), (model_id, "auto", "3")]
+    # a customer may delete an automatic save; the next prune skips it
+    await service.delete_checkpoint("tenant", model_id, "auto/4")
+    await steps.step()
+    await _due(service)
+    assert [n for _, k, n in _uploads(mirror) if k == "auto"][-2:] == ["5", "6"]
+    assert _committed(service, model_id, "auto", "5") is not None
+    assert _committed(service, model_id, "auto", "6") is not None
+
+
+async def test_final_save_skips_a_model_whose_last_save_holds_its_last_step(mirrored):
+    service, mirror = mirrored
+    held = await created_model(service)
+    stale = await created_model(service)
+    held_steps = _Steps(service, held)
+    await held_steps.step()
+    await held_steps.run("save_weights_external", {"name": "x", "ttl_seconds": None, "age_encryption_recipients": []})
+    stale_steps = _Steps(service, stale)
+    await stale_steps.step()
+    await _due(service)  # auto/1 holds stale's step 1
+    await stale_steps.step()
+    uploads = len(mirror.uploads)
+
+    assert sorted(await service.final_save()) == sorted([held, stale])
+    assert _uploads(mirror)[uploads:] == [(stale, "external_weights", "final")]
+    assert _committed(service, stale, "external_weights", "final") is not None
+    # a second call (the wrapper's retry) saves nothing more and reports the same models
+    assert sorted(await service.final_save()) == sorted([held, stale])
+    assert len(mirror.uploads) == uploads + 1
+
+
+async def test_final_save_uses_the_sampler_format_without_the_official_export(tmp_path):
+    service, mirror, task = await _running(tmp_path, exports_tinker_names=False)
+    try:
+        model_id = await created_model(service)
+        await _Steps(service, model_id).step()
+        assert await service.final_save() == [model_id]
+        assert _uploads(mirror) == [(model_id, "sampler_weights", "final")]
+    finally:
+        await _stop(task)
+
+
+async def test_a_failed_final_save_fails_the_call_and_is_retried(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    await _Steps(service, model_id).step()
+    mirror.fail = MirrorError("down")
+    with pytest.raises(service_module.FinalSaveError, match="down"):
+        await service.final_save()
+    mirror.fail = None
+    assert await service.final_save() == [model_id]
+    assert _uploads(mirror) == [(model_id, "external_weights", "final")]
+
+
+async def test_training_is_refused_after_the_final_save(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.step()
+    await steps.run("save_weights_for_sampler", {"sampler_path": "s", "ttl_seconds": None})
+    await steps.run("save_weights_external", {"name": "e", "ttl_seconds": None, "age_encryption_recipients": []})
+    await service.final_save()
+
+    refused = [
+        ("forward_backward", fb_payload(model_id, 0, [datum()])),
+        ("optim_step", {"adam_params": ADAM}),
+        ("save_state", {"name": "late", "overwrite": False, "ttl_seconds": None}),
+        ("save_weights_external", {"name": "late", "ttl_seconds": None, "age_encryption_recipients": []}),
+    ]
+    for op, payload in refused:
+        with pytest.raises(UserInputError, match="order has stopped"):
+            service.submit("tenant", op, payload | {"model_id": model_id, "seq_id": 99})
+    with pytest.raises(UserInputError, match="order has stopped"):
+        await created_model(service)
+    assert await _due(service) == [], "no automatic save after the final one"
+
+    # sampling and downloads keep working
+    request_id, _ = service.submit_sample("tenant", {
+        "model_path": f"tinker://{model_id}/sampler_weights/s", "prompt_tokens": [1, 2], "num_samples": 1,
+        "sampling_params": {"max_tokens": 4}})
+    assert (await await_settled(service, "tenant", request_id)).state == DONE
+    urls = await service.external_weights_urls("tenant", model_id, "external_weights/e", "http://gw/")
+    assert urls["urls"]
+
+
+async def test_final_save_route_is_loopback_only(service):
+    model_id = await created_model(service)
+
+    async def post(client=("127.0.0.1", 50000), headers=None):
+        transport = httpx.ASGITransport(app=build_app(service), client=client)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+            return await http.post("/internal/final_save", headers=headers)
+
+    assert (await post(client=("203.0.113.5", 50000))).status_code == 403
+    # the public tunnel connects from loopback too, and says so in its headers
+    assert (await post(headers={"cf-connecting-ip": "203.0.113.5"})).status_code == 403
+    assert (await post(headers={"x-forwarded-for": "203.0.113.5"})).status_code == 403
+    assert service.models[model_id], "a refused call stops nothing"
+    assert service.submit("tenant", "optim_step", {"model_id": model_id, "seq_id": 1, "adam_params": ADAM})
+
+    reply = await post(client=("::1", 50000))
+    assert reply.status_code == 200 and reply.json() == {"model_ids": [model_id]}

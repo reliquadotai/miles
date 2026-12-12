@@ -4,6 +4,7 @@ An internal datum has tokens = model_input + target_tokens[-1:] and explicit tar
 Its target_len counts every label position, including prompt positions; loss inputs align to it.
 """
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
@@ -17,6 +18,8 @@ class CommandOp(str, Enum):
     LOAD_STATE = "load_state"
     SAVE_WEIGHTS_FOR_SAMPLER = "save_weights_for_sampler"
     SAVE_WEIGHTS_EXTERNAL = "save_weights_external"
+    # the gateway's own automatic or final save (payload ``kind``); never accepted from a client
+    GATEWAY_SAVE = "gateway_save"
 
     def is_batch(self) -> bool:
         """Batch ops pack into BatchUnits; every other op is a barrier."""
@@ -161,6 +164,13 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
+    # automatic and final saves: optimizer steps taken, and what the latest named save holds
+    optimizer_steps: int = 0
+    weights_version: int = 0  # bumped by every optimizer step and load
+    saved_step: int = 0
+    saved_version: int | None = None
+    last_save_at: float = field(default_factory=time.monotonic)
+    auto_saves: list[int] = field(default_factory=list)  # steps of the kept automatic saves, oldest first
 
 
 @dataclass

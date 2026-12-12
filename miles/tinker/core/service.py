@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import NamedTuple
 
 from miles.tinker.core.checkpoint_expiry import CheckpointExpiry
-from miles.tinker.core.future import RequestFuture, RequestFutureStore
+from miles.tinker.core.future import DONE, RequestFuture, RequestFutureStore
 from miles.tinker.core.input_validation import (
     MIN_TTL_S,
     validate_batch_payload,
@@ -76,6 +76,16 @@ _DOWNLOAD_URL_TTL_S = 3600
 assert _DOWNLOAD_URL_TTL_S <= MIN_TTL_S
 _EXPIRY_SWEEP_S = 60
 
+# Tinker mode: each model trained since its last save is saved again after this long (from that save or its creation)
+AUTO_SAVE_EVERY_S = 1800.0
+AUTO_SAVES_KEPT = 2
+_AUTO_SAVE_CHECK_S = 30.0
+_ORDER_STOPPED = "the order has stopped: training is closed (sampling and downloads still work)"
+
+
+class FinalSaveError(Exception):
+    """A model's final save failed; a later final_save() retries it."""
+
 
 class TinkerService:
     def __init__(self, backend, config: GatewayConfig, mirror: CheckpointMirror | None = None) -> None:
@@ -117,6 +127,8 @@ class TinkerService:
             else None
         )
         self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
+        # set by final_save(): training calls are refused from then on
+        self.stopped = False
 
     async def run(self) -> None:
         await self._expire_checkpoints()
@@ -124,6 +136,12 @@ class TinkerService:
         sweep_task.add_done_callback(self._observe_background_task)
         expiry_task = asyncio.create_task(self._run_expiry_sweeper())
         expiry_task.add_done_callback(self._observe_background_task)
+        background = [sweep_task, expiry_task]
+        # without a mirror (no market) there is nobody to deliver them to
+        if self.mirror is not None:
+            auto_task = asyncio.create_task(self._run_auto_saver())
+            auto_task.add_done_callback(self._observe_background_task)
+            background.append(auto_task)
         try:
             while True:
                 if self._background_error is not None:
@@ -152,7 +170,7 @@ class TinkerService:
                 await self._wake.wait()
                 self._wake.clear()
         finally:
-            tasks = [sweep_task, expiry_task, *self._create_tasks, *(task for task, _ in self._sample_tasks.values())]
+            tasks = [*background, *self._create_tasks, *(task for task, _ in self._sample_tasks.values())]
             for task in tasks:
                 task.cancel()
             # Cleanup failures must not replace the error that stopped the dispatcher.
@@ -197,6 +215,8 @@ class TinkerService:
         model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
         if (retried := self._retried_model(tenant, session, model_seq_id)) is not None:
             return retried
+        if self.stopped:
+            raise UserInputError(_ORDER_STOPPED)
         base_model = payload["base_model"]
         if base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
@@ -223,6 +243,8 @@ class TinkerService:
         model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
         if (retried := self._retried_model(tenant, session, model_seq_id)) is not None:
             return retried
+        if self.stopped:
+            raise UserInputError(_ORDER_STOPPED)
         base_model = payload["base_model"] or self.config.base_model
         if base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
@@ -328,8 +350,13 @@ class TinkerService:
         self._close_reasons[model_id] = error
         while len(self._close_reasons) > 4 * self.config.n_slots:
             self._close_reasons.pop(next(iter(self._close_reasons)))
+        gateway_saves = [
+            pending.command.request_id
+            for pending in self.scheduler.model_queue(model_id).queue
+            if pending.command.op == CommandOp.GATEWAY_SAVE
+        ]
         self.scheduler.remove_model_queue(model_id)
-        for request_id in [record.create_request_id, *record.request_id_by_seq.values()]:
+        for request_id in [record.create_request_id, *record.request_id_by_seq.values(), *gateway_saves]:
             if self.futures.get(request_id, record.tenant) is not None:
                 self.futures.fail(request_id, error, category)
         if await self.backend.trainer_dead():
@@ -347,6 +374,10 @@ class TinkerService:
             op = CommandOp(op)
         except ValueError:
             raise UserInputError(f"unknown command op {op!r}") from None
+        if op == CommandOp.GATEWAY_SAVE:
+            raise UserInputError(f"unknown command op {op.value!r}")
+        if self.stopped:
+            raise UserInputError(_ORDER_STOPPED)
         model_id = payload["model_id"]
         record = self.get_model(tenant, model_id)
         seq_id = validate_seq_id(payload["seq_id"], "seq_id")
@@ -472,14 +503,25 @@ class TinkerService:
         record = self.models[model_queue.model_id]
         payload = pending.command.payload
         if barrier.op == CommandOp.SAVE_STATE:
-            return [await self._save_state(record, payload)]
-        if barrier.op == CommandOp.LOAD_STATE:
-            return [await self._load_state(record, payload)]
-        if barrier.op == CommandOp.SAVE_WEIGHTS_FOR_SAMPLER:
-            return [await self._save_weights_for_sampler(record, payload)]
-        if barrier.op == CommandOp.SAVE_WEIGHTS_EXTERNAL:
-            return [await self._save_weights_external(record, payload)]
-        raise UserInputError(f"unknown barrier op {barrier.op!r}")
+            outcome = await self._save_state(record, payload)
+        elif barrier.op == CommandOp.LOAD_STATE:
+            outcome = await self._load_state(record, payload)
+            if "error" not in outcome:
+                record.weights_version += 1
+            return [outcome]
+        elif barrier.op == CommandOp.SAVE_WEIGHTS_FOR_SAMPLER:
+            outcome = await self._save_weights_for_sampler(record, payload)
+            if payload.get("sampler_path") is None:
+                return [outcome]  # the per-step one is not a save of the model
+        elif barrier.op == CommandOp.SAVE_WEIGHTS_EXTERNAL:
+            outcome = await self._save_weights_external(record, payload)
+        elif barrier.op == CommandOp.GATEWAY_SAVE:
+            return [await self._gateway_save(record, payload["kind"])]
+        else:
+            raise UserInputError(f"unknown barrier op {barrier.op!r}")
+        if "error" not in outcome:
+            self._mark_saved(record)
+        return [outcome]
 
     async def _step_optimizers(self, entries: list) -> list[dict]:
         adam_params_by_slot = {
@@ -492,8 +534,120 @@ class TinkerService:
             if "error" in outcome:
                 outcomes.append(outcome)
             else:
+                record = self.models[model_queue.model_id]
+                record.optimizer_steps += 1
+                record.weights_version += 1
                 outcomes.append({"op": "optim_step", "metrics": {key: float(value) for key, value in outcome.items()}})
         return outcomes
+
+    @staticmethod
+    def _mark_saved(record: ModelRecord) -> None:
+        record.saved_step, record.saved_version = record.optimizer_steps, record.weights_version
+        record.last_save_at = time.monotonic()
+
+    async def _run_auto_saver(self) -> None:
+        while True:
+            await asyncio.sleep(_AUTO_SAVE_CHECK_S)
+            self._queue_due_auto_saves(time.monotonic())
+
+    def _queue_due_auto_saves(self, now: float) -> list[RequestFuture]:
+        """Queue an automatic save for each model that stepped since its last save, at least AUTO_SAVE_EVERY_S
+        after that save (or its creation); off without a mirror and after the final save."""
+        if self.mirror is None or self.stopped:
+            return []
+        due = []
+        for record in list(self.models.values()):
+            queue = self.scheduler.model_queue(record.model_id).queue
+            if any(pending.command.op == CommandOp.GATEWAY_SAVE for pending in queue):
+                continue  # one already waits
+            if record.optimizer_steps > record.saved_step and now - record.last_save_at >= AUTO_SAVE_EVERY_S:
+                due.append(self._queue_gateway_save(record, "auto"))
+        return due
+
+    def _queue_gateway_save(self, record: ModelRecord, kind: str) -> RequestFuture:
+        """A barrier behind the model's queued commands, so never inside a step."""
+        future = self.futures.create(record.model_id, record.tenant)
+        self._arrival_counter += 1
+        self.scheduler.model_queue(record.model_id).append_gateway(
+            Command(
+                model_id=record.model_id,
+                seq_id=0,
+                op=CommandOp.GATEWAY_SAVE,
+                payload={"kind": kind},
+                request_id=future.request_id,
+                arrival=self._arrival_counter,
+            )
+        )
+        self._wake.set()
+        return future
+
+    async def final_save(self) -> list[str]:
+        """Stop training, then save each live model as ``final`` unless its latest save holds its last state.
+        Returns every live model's id (saved or already current); raises FinalSaveError if any save failed."""
+        self.stopped = True
+        queued = [(model_id, self._queue_gateway_save(record, "final")) for model_id, record in self.models.items()]
+        for _, future in queued:
+            await future.settled.wait()
+        failures = [f"{model_id}: {future.error}" for model_id, future in queued if future.state != DONE]
+        if failures:
+            raise FinalSaveError("final save failed for " + "; ".join(failures))
+        return [model_id for model_id, _ in queued]
+
+    async def _gateway_save(self, record: ModelRecord, kind: str) -> dict:
+        """``auto/<step>`` or the final save, in the final save's format: the official export where the family has
+        it, else the sampler format. Skipped when the latest save already holds the model's state."""
+        if kind == "auto":
+            current, name, ckpt_kind = record.optimizer_steps == record.saved_step, str(record.optimizer_steps), "auto"
+        else:
+            current, name = record.saved_version == record.weights_version, "final"
+            ckpt_kind = "external_weights" if self._exports_external() else "sampler_weights"
+        if current:
+            return {"op": "gateway_save", "skipped": True}
+        path = resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, ckpt_kind, name)
+        root = os.path.dirname(path)
+        fields = dict(
+            slot=record.slot,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest(record.tenant),
+            parametrization_fields=build_parametrization_fields(record, self.config),
+        )
+        if self._exports_external():
+            written = await self.backend.export_external(**fields, age_encryption_recipients=[])
+        else:
+            written = await self.backend.export_slot(**fields)
+        tinker_path = f"tinker://{record.model_id}/{ckpt_kind}/{name}"
+        # a customer's own "final" is replaced (restored if the mirror fails)
+        if failure := await self._commit_and_mirror(
+            record, tinker_path, root, name, written, None, overwrite=os.path.lexists(path)
+        ):
+            return failure
+        await self._set_expiry_after_commit(tinker_path, written.commit_id, None)
+        self._mark_saved(record)
+        if kind == "auto":
+            record.auto_saves.append(record.optimizer_steps)
+            await self._prune_auto_saves(record)
+        return {"op": "gateway_save", "path": tinker_path}
+
+    def _exports_external(self) -> bool:
+        return self.config.exports_tinker_names and not self.config.full_training
+
+    async def _prune_auto_saves(self, record: ModelRecord) -> None:
+        """Delete all but the latest AUTO_SAVES_KEPT automatic saves, as a customer's delete does; requires the
+        trainer lock. A failed delete stays listed and is retried after the next automatic save."""
+        while len(record.auto_saves) > AUTO_SAVES_KEPT:
+            name = str(record.auto_saves[0])
+            tinker_path = f"tinker://{record.model_id}/auto/{name}"
+            root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "auto", name))
+            try:
+                async with self._expiry_lock:
+                    await self._delete_checkpoint(tinker_path, root, name, None)
+            except FileNotFoundError:
+                pass  # the customer deleted it
+            except (OSError, ValueError, AssertionError, MirrorError):
+                logger.exception(f"could not delete automatic save {tinker_path}; retrying after the next one")
+                return
+            record.auto_saves.pop(0)
 
     async def _finish_request(self, model_queue, pending, outcome: dict) -> None:
         if "error" in outcome:
@@ -526,31 +680,36 @@ class TinkerService:
             parametrization_fields=build_parametrization_fields(record, self.config),
         )
         tinker_path = f"tinker://{record.model_id}/weights/{name}"
+        if failure := await self._commit_and_mirror(
+            record, tinker_path, root, name, written, payload["ttl_seconds"], overwrite=payload["overwrite"]
+        ):
+            return failure
+        await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
+        return {"op": "save_state", "path": tinker_path}
+
+    async def _commit_and_mirror(
+        self, record: ModelRecord, tinker_path: str, root: str, name: str, written, ttl_seconds, *, overwrite: bool
+    ) -> dict | None:
+        """Commit a written save and mirror it; the save's failure, or None."""
         # a mirrored overwrite keeps the commit it replaces restorable until the mirror lands: no retired-dir cleanup
         # runs in between
-        restorable = self.mirror is not None and payload["overwrite"]
+        restorable = self.mirror is not None and overwrite
         async with self._cleanup_lock if restorable else contextlib.nullcontext():
             previous = await asyncio.to_thread(self._live_commit_id, root, name) if restorable else None
             # an overwrite's old expiry names the old commit, so it never deletes this one, whether or not it lands
             try:
                 # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
-                await asyncio.to_thread(
-                    self.backend.commit_adapter, root, name, written, overwrite=payload["overwrite"]
-                )
+                await asyncio.to_thread(self.backend.commit_adapter, root, name, written, overwrite=overwrite)
             except ValueError as error:
                 # the commit refuses to replace a link it did not write (e.g. an operator's link to a shared adapter)
                 raise UserInputError(f"cannot commit checkpoint {name!r}: {error}") from None
             except OSError as error:
                 # a storage failure loses only this save
                 return {"error": f"cannot commit checkpoint {name!r}: {error}", "error_category": "server"}
-            failure = await self._mirror_save(
-                record, tinker_path, root, written.commit_id, payload["ttl_seconds"], previous=previous
-            )
+            failure = await self._mirror_save(record, tinker_path, root, written.commit_id, ttl_seconds,
+                                              previous=previous)
         self._delete_retired_outside_the_lock(root)
-        if failure:
-            return failure
-        await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
-        return {"op": "save_state", "path": tinker_path}
+        return failure
 
     def _live_commit_id(self, root: str, name: str) -> str | None:
         try:

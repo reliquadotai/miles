@@ -8,7 +8,8 @@ from miles.tinker.core.input_validation import validate_checkpoint_metadata, val
 from miles.tinker.core.types import GatewayConfig, ModelRecord, OwnershipError, UserInputError
 
 
-CHECKPOINT_KINDS = ("weights", "sampler_weights", "external_weights")
+# auto: the gateway's automatic saves
+CHECKPOINT_KINDS = ("weights", "sampler_weights", "external_weights", "auto")
 
 
 def parse_tinker_path(path: str) -> tuple[str, str, str]:

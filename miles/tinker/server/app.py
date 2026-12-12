@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 from contextlib import suppress
@@ -10,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from miles.tinker.core.future import FAILED, PENDING
-from miles.tinker.core.service import TinkerService
+from miles.tinker.core.service import FinalSaveError, TinkerService
 from miles.tinker.core.types import MirrorError, NotFoundError, OwnershipError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
@@ -71,6 +72,19 @@ def _tenant(request: Request) -> str:
     return key
 
 
+# a proxy (the order's tunnel connects from loopback) names the real client in one of these
+_FORWARDING_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip", "forwarded")
+
+
+def _from_this_host(request: Request) -> bool:
+    if request.client is None or any(header in request.headers for header in _FORWARDING_HEADERS):
+        return False
+    try:
+        return ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
+
 def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = None) -> FastAPI:
     app = FastAPI()
     app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
@@ -92,6 +106,17 @@ def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = N
         # the market's refusal keeps its status; no answer (transport, 5xx) is a retryable 503
         status = {"scope": 403, "size": 413}.get(error.code, 409 if error.code else 503)
         return JSONResponse(status_code=status, content={"error": str(error)})
+
+    @app.post("/internal/final_save")
+    async def final_save(request: Request):
+        """The pod wrapper, once the order stopped: save every live model, then refuse training."""
+        if not _from_this_host(request):
+            return JSONResponse(status_code=403, content={"error": "loopback only"})
+        try:
+            return {"model_ids": await service.final_save()}
+        except FinalSaveError as error:
+            # the wrapper retries; models already saved are skipped then
+            return JSONResponse(status_code=503, content={"error": str(error)})
 
     @app.get("/api/v1/healthz")
     async def healthz():
