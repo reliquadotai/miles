@@ -89,8 +89,9 @@ def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = N
 
     @app.exception_handler(MirrorError)
     async def _mirror_error(request: Request, error: MirrorError):
-        # the market's bucket did not answer: retryable
-        return JSONResponse(status_code=503, content={"error": str(error)})
+        # the market's refusal keeps its status; no answer (transport, 5xx) is a retryable 503
+        status = {"scope": 403, "size": 413}.get(error.code, 409 if error.code else 503)
+        return JSONResponse(status_code=status, content={"error": str(error)})
 
     @app.get("/api/v1/healthz")
     async def healthz():

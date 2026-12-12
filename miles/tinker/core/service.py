@@ -4,6 +4,7 @@ The trainer lock serializes trainer calls across dispatch, model creation, and l
 
 import asyncio
 import collections
+import contextlib
 import logging
 import os
 import secrets
@@ -525,27 +526,51 @@ class TinkerService:
             parametrization_fields=build_parametrization_fields(record, self.config),
         )
         tinker_path = f"tinker://{record.model_id}/weights/{name}"
-        # an overwrite's old expiry names the old commit, so it never deletes this one, whether or not the commit lands
-        try:
-            # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
-            await asyncio.to_thread(self.backend.commit_adapter, root, name, written, overwrite=payload["overwrite"])
-        except ValueError as error:
-            # the commit refuses to replace a link it did not write (e.g. an operator's link to a shared adapter)
-            raise UserInputError(f"cannot commit checkpoint {name!r}: {error}") from None
-        except OSError as error:
-            # a storage failure loses only this save
-            return {"error": f"cannot commit checkpoint {name!r}: {error}", "error_category": "server"}
+        # a mirrored overwrite keeps the commit it replaces restorable until the mirror lands: no retired-dir cleanup
+        # runs in between
+        restorable = self.mirror is not None and payload["overwrite"]
+        async with self._cleanup_lock if restorable else contextlib.nullcontext():
+            previous = await asyncio.to_thread(self._live_commit_id, root, name) if restorable else None
+            # an overwrite's old expiry names the old commit, so it never deletes this one, whether or not it lands
+            try:
+                # the commit's recovery walk and fsyncs hit shared storage; keep the event loop serving
+                await asyncio.to_thread(
+                    self.backend.commit_adapter, root, name, written, overwrite=payload["overwrite"]
+                )
+            except ValueError as error:
+                # the commit refuses to replace a link it did not write (e.g. an operator's link to a shared adapter)
+                raise UserInputError(f"cannot commit checkpoint {name!r}: {error}") from None
+            except OSError as error:
+                # a storage failure loses only this save
+                return {"error": f"cannot commit checkpoint {name!r}: {error}", "error_category": "server"}
+            failure = await self._mirror_save(
+                record, tinker_path, root, written.commit_id, payload["ttl_seconds"], previous=previous
+            )
         self._delete_retired_outside_the_lock(root)
-        if failure := await self._mirror_save(record, tinker_path, root, written.commit_id, payload["ttl_seconds"]):
+        if failure:
             return failure
         await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
         return {"op": "save_state", "path": tinker_path}
 
+    def _live_commit_id(self, root: str, name: str) -> str | None:
+        try:
+            files = self.backend.resolve_checkpoint_files(root, name, None)
+        except (ValueError, OwnershipError):
+            return None
+        return None if files is None else files["commit_id"]
+
     async def _mirror_save(
-        self, record: ModelRecord, tinker_path: str, root: str, commit_id: str, ttl_seconds: int | None
+        self,
+        record: ModelRecord,
+        tinker_path: str,
+        root: str,
+        commit_id: str,
+        ttl_seconds: int | None,
+        previous: str | None = None,
     ) -> dict | None:
         """Mirror a named save just committed here; None once the market holds it. On failure the local commit is
-        deleted and the save's failure returned: the SDK never sees an unmirrored save succeed."""
+        deleted (``previous``, the commit an overwrite retired, is live again) and the save's failure returned: the
+        SDK never sees an unmirrored save succeed."""
         if self.mirror is None:
             return None
         _, kind, name = parse_tinker_path(tinker_path)
@@ -559,15 +584,22 @@ class TinkerService:
             return None
         except Exception as error:
             # whatever the market or the disk did, only this save fails
-            if not isinstance(error, (MirrorError, OSError)):
+            if not isinstance(error, (MirrorError, OSError, UserInputError)):
                 logger.exception(f"mirroring {tinker_path} failed")
-            reason = str(error)
+            reason, category = str(error), "user" if isinstance(error, UserInputError) else "server"
         try:
             async with self._expiry_lock:
-                await self._delete_local_checkpoint(tinker_path, root, name, record.tenant)
+                await asyncio.to_thread(self.backend.delete_adapter, root, name, record.tenant)
+                restored = previous is not None and await asyncio.to_thread(
+                    self.backend.restore_retired_adapter, root, name, previous
+                )
+                if not restored:
+                    await asyncio.to_thread(self.expiry.drop, tinker_path)
         except (OSError, ValueError, AssertionError):
             logger.exception(f"could not delete {tinker_path} after its mirror failed")
-        return {"error": f"could not mirror {tinker_path}: {reason}", "error_category": "server"}
+        # waits for the cleanup lock, so after any restore
+        self._delete_retired_outside_the_lock(root)
+        return {"error": f"could not mirror {tinker_path}: {reason}", "error_category": category}
 
     async def _set_expiry_after_commit(self, tinker_path: str, commit_id: str, ttl_seconds: int | None) -> None:
         try:
@@ -814,10 +846,14 @@ class TinkerService:
         copy goes first: a failed delete there keeps the checkpoint here, retried by the caller."""
         if self.mirror is not None:
             model_id, kind, name_ = parse_tinker_path(tinker_path)
-            await self.mirror.delete(model_id, kind, name_)
-        await self._delete_local_checkpoint(tinker_path, root, name, tenant)
-
-    async def _delete_local_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
+            try:
+                await self.mirror.delete(model_id, kind, name_)
+            except UserInputError:
+                pass  # a name the bucket cannot hold was never mirrored
+            except MirrorError as error:
+                # the market never held it (saved before mirroring); anything else keeps it here
+                if error.code not in ("scope", "missing"):
+                    raise
         await asyncio.to_thread(self.backend.delete_adapter, root, name, tenant)
         await asyncio.to_thread(self.expiry.drop, tinker_path)
         self._delete_retired_outside_the_lock(root)

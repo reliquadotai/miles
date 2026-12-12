@@ -10,7 +10,7 @@ from tests.fast.tinker.harness import FakeBackend, await_settled, created_model,
 
 from miles.tinker.core.future import DONE, FAILED, PENDING
 from miles.tinker.core.service import TinkerService
-from miles.tinker.core.types import MirrorError, NotFoundError
+from miles.tinker.core.types import MirrorError, NotFoundError, UserInputError
 from miles.tinker.core.utils import resolve_checkpoint_dir
 
 
@@ -202,3 +202,50 @@ async def test_without_a_mirror_downloads_stay_local(tmp_path):
         run_task.cancel()
         with suppress(asyncio.CancelledError):
             await run_task
+
+
+async def test_an_overwrite_whose_mirror_fails_keeps_the_previous_commit(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    first = service.submit("tenant", "save_state", _save_state(model_id, 1, "ckpt", ttl_seconds=7200))
+    assert (await await_settled(service, "tenant", first)).state == DONE
+    previous = _committed(service, model_id, "weights", "ckpt")
+    expiry = service.expiry.entry(f"tinker://{model_id}/weights/ckpt")
+
+    mirror.fail = MirrorError("market refused the commit: closed", code="closed")
+    again = service.submit("tenant", "save_state", _save_state(model_id, 2, "ckpt", overwrite=True))
+    assert (await await_settled(service, "tenant", again)).state == FAILED
+    await asyncio.gather(*service._cleanup_tasks)
+    assert _committed(service, model_id, "weights", "ckpt") == previous, "the acknowledged commit is live again"
+    assert service.expiry.entry(f"tinker://{model_id}/weights/ckpt") == expiry
+    root = Path(previous["path"]).parent
+    assert sorted(p.name for p in root.iterdir()) == sorted(["ckpt", Path(previous["path"]).name]), "the failed commit is gone"
+
+    load = service.submit("tenant", "load_state", {"model_id": model_id, "seq_id": 3, "path": f"tinker://{model_id}/weights/ckpt", "optimizer": True})
+    assert (await await_settled(service, "tenant", load)).state == DONE
+    assert service.backend.named("load_slot")[-1]["source"]["path"] == previous["path"]
+
+
+async def test_a_name_the_bucket_cannot_hold_is_a_user_error(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    mirror.fail = UserInputError("'a..b' cannot be mirrored")
+    future = await await_settled(service, "tenant", service.submit("tenant", "save_state", _save_state(model_id, 1, "a..b")))
+    assert future.state == FAILED and future.error_category == "user"
+    assert _committed(service, model_id, "weights", "a..b") is None
+
+
+@pytest.mark.parametrize("refusal", [UserInputError("'a..b' cannot be mirrored"), MirrorError("not indexed", code="scope"), MirrorError("gone", code="missing")])
+async def test_a_checkpoint_the_market_never_held_is_still_deleted_here(mirrored, monkeypatch, refusal):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    for seq_id, name, ttl in ((1, "by-hand", None), (2, "expiring", 3600)):
+        save = service.submit("tenant", "save_state", _save_state(model_id, seq_id, name, ttl_seconds=ttl))
+        assert (await await_settled(service, "tenant", save)).state == DONE
+    mirror.fail = refusal
+    await service.delete_checkpoint("tenant", model_id, "weights/by-hand")
+    assert _committed(service, model_id, "weights", "by-hand") is None
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3601)
+    await service._expire_checkpoints()
+    assert _committed(service, model_id, "weights", "expiring") is None

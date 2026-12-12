@@ -458,12 +458,13 @@ def test_the_allow_list_is_read_from_the_environment():
     assert allowed_key_digests({"RELIQUARY_TINKER_API_KEY_SHA256S": "AB, cd ,"}) == frozenset({"ab", "cd"})
 
 
-async def test_a_mirror_failure_is_a_retryable_503(client, service, monkeypatch):
+@pytest.mark.parametrize(("code", "status"), [(None, 503), ("scope", 403), ("size", 413), ("closed", 409), ("missing", 409), ("conflict", 409), ("invalid", 409), ("limit", 409)])
+async def test_a_mirror_failure_maps_to_its_status(client, service, monkeypatch, code, status):
     from miles.tinker.core.types import MirrorError
 
-    async def unreachable(*args):
-        raise MirrorError("market unreachable")
+    async def refused(*args):
+        raise MirrorError("market said no", code=code)
 
-    monkeypatch.setattr(service, "delete_checkpoint", unreachable)
+    monkeypatch.setattr(service, "delete_checkpoint", refused)
     reply = await client.delete("/api/v1/training_runs/m/checkpoints/weights/x", headers=_headers())
-    assert reply.status_code == 503 and "unreachable" in reply.json()["error"]
+    assert reply.status_code == status and "said no" in reply.json()["error"]

@@ -6,8 +6,8 @@ import json
 import httpx
 import pytest
 
-from miles.tinker.core.types import MirrorError
-from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
+from miles.tinker.core.types import MirrorError, UserInputError
+from miles.tinker.mirror import CheckpointMirror, bucket_segment, task_id_from_market_url
 
 PREFIX = "reliquary/tinker-checkpoints/task-1"
 
@@ -70,7 +70,7 @@ async def test_an_upload_puts_every_file_then_commits_their_hashes(tmp_path):
     entry = await _mirror(market).upload("model-1", "weights", "ckpt", "c0ffee", str(tmp_path), sorted(files), ttl_seconds=7200, created_at=1234.5)
 
     assert market.routes() == ["uploads", "commit"]
-    flat = {"adapter_config.json": "adapter_config.json", "adapter_model.safetensors": "adapter_model.safetensors", "adapter_state/.metadata": "adapter_state...metadata", "adapter_state/__0_0.distcp": "adapter_state..__0_0.distcp"}
+    flat = {"adapter_config.json": "adapter_config.json", "adapter_model.safetensors": "adapter_model.safetensors", "adapter_state/.metadata": "adapter_state--.metadata", "adapter_state/__0_0.distcp": "adapter_state--__0_0.distcp"}
     keys = [f"{PREFIX}/model-1/weights/ckpt/c0ffee/{flat[f]}" for f in sorted(files)]
     assert market.calls[0][1] == {"keys": keys, "sizes": [len(files[f]) for f in sorted(files)]}
     assert market.objects == {key: files[f] for key, f in zip(keys, sorted(files), strict=False)}
@@ -123,7 +123,7 @@ async def test_session_model_ids_map_to_bucket_segments_and_ambiguous_names_are_
     await _mirror(market).upload("session-ab:train:0", "weights", "ck:1", "c1", str(tmp_path), ["a.json"], ttl_seconds=None, created_at=1.0)
     assert market.calls[0][1]["keys"] == [f"{PREFIX}/session-ab..train..0/weights/ck..1/c1/a.json"]
     assert market.calls[1][1]["model_id"] == "session-ab..train..0" and market.calls[1][1]["name"] == "ck..1"
-    with pytest.raises(MirrorError, match="cannot be mirrored"):
+    with pytest.raises(UserInputError, match="cannot be mirrored"):
         await _mirror(market).upload("m", "weights", "a..b", "c1", str(tmp_path), ["a.json"], ttl_seconds=None, created_at=1.0)
 
 
@@ -156,3 +156,56 @@ def test_the_task_id_is_read_from_the_market_url():
     assert task_id_from_market_url("https://front.example/rl/task-1/trainer") == "task-1"
     assert task_id_from_market_url("https://front.example/rl/task-1/trainer/") == "task-1"
     assert task_id_from_market_url("http://market") is None
+
+
+@pytest.mark.parametrize(("sep", "mark", "pattern"), [(":", ".", r"[A-Za-z0-9._-]{1,128}"), ("/", "-", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")])
+def test_the_segment_mapping_is_injective(sep, mark, pattern):
+    import itertools
+    import re
+
+    alphabet = ["x", ".", "-", sep]
+    values = ["a" + "".join(p) + "b" for n in (1, 2, 3) for p in itertools.product(alphabet, repeat=n)]
+    values += ["a.:b", "a:.b", "x./y", "x/.y"]
+    mapped = {}
+    for value in values:
+        try:
+            out = bucket_segment(value, sep, re.compile(pattern), mark)
+        except UserInputError:
+            continue
+        assert out not in mapped, f"{value!r} and {mapped[out]!r} both map to {out!r}"
+        mapped[out] = value
+    for ambiguous in (f"a{mark}{sep}b", f"a{sep}{mark}b", f"a{mark}{mark}b"):
+        with pytest.raises(UserInputError):
+            bucket_segment(ambiguous, sep, re.compile(pattern), mark)
+    if sep == ":":
+        assert "a.:b" not in mapped.values() and "a:.b" not in mapped.values()
+    else:
+        assert mapped["x.--y"] == "x./y" and mapped["x--.y"] == "x/.y", "the DCP layout's '/.' stays mirrorable"
+
+
+async def test_a_failed_put_cancels_its_siblings(tmp_path):
+    import asyncio
+
+    started, cancelled = [], []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "bucket":
+            body = json.loads(request.content)
+            return httpx.Response(200, json={"urls": {k: f"https://bucket/{k}" for k in body["keys"]}})
+        name = request.url.path.rsplit("/", 1)[1]
+        started.append(name)
+        if name == "bad.json":
+            return httpx.Response(403)
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(name)
+            raise
+        return httpx.Response(200)
+
+    for name in ("bad.json", "slow.json"):
+        (tmp_path / name).write_bytes(b"x")
+    mirror = CheckpointMirror("http://market/rl/task-1/trainer", "tok", task_id="task-1", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(MirrorError, match="bad.json"):
+        await asyncio.wait_for(mirror.upload("m", "weights", "ck", "c1", str(tmp_path), ["bad.json", "slow.json"], ttl_seconds=None, created_at=1.0), 5)
+    assert cancelled == ["slow.json"]
