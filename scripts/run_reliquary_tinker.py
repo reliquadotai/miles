@@ -77,7 +77,9 @@ def serve(args: ScriptArgs):
         f"--lora-rank {args.lora_rank} --lora-alpha {args.lora_alpha} --lora-dropout 0.0 "
         "--no-gradient-accumulation-fusion "
         f"--multi-lora-n-adapters {args.n_adapters} "
-        f'--target-modules "{args.target_modules}"'
+        f'--target-modules "{args.target_modules}" '
+        # several clients' rows share one backward: an 8B base at 8192 tokens/GPU fits 80 GB only with full recompute
+        "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1"
     )
     if args.mode == "full":
         lora_args = "--tinker-full-training --use-distributed-optimizer --no-gradient-accumulation-fusion"
@@ -125,6 +127,8 @@ def serve(args: ScriptArgs):
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.model_type,
         train_script="serve_tinker.py",
+        # LoRA mode (no SGLang, no memory saver): expandable segments keep mixed-length batches from fragmenting
+        extra_env_vars={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"} if args.mode == "lora" else None,
         megatron_path=args.megatron_path,
         job_lifetime="launcher",
     )

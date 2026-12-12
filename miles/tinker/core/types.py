@@ -4,8 +4,10 @@ An internal datum has tokens = model_input + target_tokens[-1:] and explicit tar
 Its target_len counts every label position, including prompt positions; loss inputs align to it.
 """
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Protocol
 
 
 class CommandOp(str, Enum):
@@ -16,6 +18,8 @@ class CommandOp(str, Enum):
     LOAD_STATE = "load_state"
     SAVE_WEIGHTS_FOR_SAMPLER = "save_weights_for_sampler"
     SAVE_WEIGHTS_EXTERNAL = "save_weights_external"
+    # the gateway's own automatic or final save (payload ``kind``); never accepted from a client
+    GATEWAY_SAVE = "gateway_save"
 
     def is_batch(self) -> bool:
         """Batch ops pack into BatchUnits; every other op is a barrier."""
@@ -42,6 +46,12 @@ LOSS_INPUT_KEYS = {
 # loss inputs kept as int64 (a Gumbel key is a full 64-bit integer; float would lose its bits)
 INTEGER_LOSS_INPUTS = ("draw_keys", "group_ids")
 
+# the losses verified in the forward when they train miner samples (Tinker mode, ``verify_samples``): the RL losses
+# substitute v*; cross_entropy (SFT, and the backward pass of the SDK's forward_backward_custom, whose weights are the
+# client's gradient on the miner's tokens) only drops rejected rows
+SUBSTITUTED_LOSS_FNS = ("importance_sampling", "ppo", "cispo", "dro", "gspo")
+VERIFIED_LOSS_FNS = (*SUBSTITUTED_LOSS_FNS, "cross_entropy")
+
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
     "cross_entropy": ("weights",),
@@ -65,6 +75,27 @@ class NotFoundError(Exception):
 
 class OwnershipError(Exception):
     """model/checkpoint does not belong to the caller's tenant."""
+
+
+class MirrorError(Exception):
+    """The market's bucket did not take a mirror call; ``code`` is the market's refusal (scope, size, closed, ...)."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class CheckpointMirror(Protocol):
+    """Where named saves are mirrored (the market's bucket); raises MirrorError."""
+
+    async def upload(self, model_id: str, kind: str, name: str, commit_id: str, root_dir: str, files: list[str], *,
+                     ttl_seconds: int | None, created_at: float) -> dict: ...
+
+    # presigned GET URLs by local file name
+    async def checkpoint_urls(self, model_id: str, kind: str, name: str, commit_id: str,
+                              files: list[str]) -> dict[str, str]: ...
+
+    async def delete(self, model_id: str, kind: str, name: str) -> None: ...
 
 
 @dataclass
@@ -96,6 +127,12 @@ class GatewayConfig:
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
 
     full_training: bool = False
+    # Tinker mode: samples are registered at sample time and verified when they come back in a built-in loss
+    verify_samples: bool = False
+    sample_ttl_s: float = 3600.0
+    max_samples_per_tenant: int = 200_000
+    # a sample whose largest Gumbel gap is over this trains (substituted) but its miner is not paid (RL_SUBSTITUTE_GAP)
+    pay_gap: float = 3.0
 
     def __post_init__(self) -> None:
         if self.full_training and self.n_slots != 1:
@@ -127,6 +164,15 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
+    # automatic and final saves: optimizer steps taken, and what the latest named save holds
+    optimizer_steps: int = 0
+    weights_version: int = 0  # bumped by every optimizer step and load
+    saved_step: int = 0
+    saved_version: int | None = None
+    last_save_at: float = field(default_factory=time.monotonic)
+    # a failed automatic save waits a full period too (no retry storm while the market is down)
+    last_auto_attempt_at: float = 0.0
+    auto_saves: list[int] = field(default_factory=list)  # steps of the kept automatic saves, oldest first
 
 
 @dataclass

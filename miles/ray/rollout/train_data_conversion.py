@@ -540,6 +540,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "advantages",
             "draw_keys",
             "draw_mask",
+            "draw_temperature",
             "sequence_ratio_mask",
             "target_tokens",
         ]:

@@ -438,3 +438,33 @@ async def test_a_file_deleted_between_resolve_and_open_is_a_404(client, service,
 
     monkeypatch.setattr(service, "download_path", download_path)
     assert (await client.get("/api/v1/external_weights/token/adapter_config.json")).status_code == 404
+
+
+async def test_a_public_gateway_serves_its_customers_keys_only(service):
+    import hashlib
+
+    allowed = frozenset({hashlib.sha256(b"customer-key").hexdigest()})
+    transport = httpx.ASGITransport(app=build_app(service, allowed_keys=allowed))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+        assert (await http.post("/api/v1/create_session", json={}, headers=_headers("customer-key"))).status_code == 200
+        refused = await http.post("/api/v1/create_session", json={}, headers=_headers("someone-else"))
+        assert refused.status_code == 403 and "unknown API key" in refused.json()["error"]
+
+
+def test_the_allow_list_is_read_from_the_environment():
+    from miles.tinker.server.app import allowed_key_digests
+
+    assert allowed_key_digests({}) is None
+    assert allowed_key_digests({"RELIQUARY_TINKER_API_KEY_SHA256S": "AB, cd ,"}) == frozenset({"ab", "cd"})
+
+
+@pytest.mark.parametrize(("code", "status"), [(None, 503), ("scope", 403), ("size", 413), ("closed", 409), ("missing", 409), ("conflict", 409), ("invalid", 409), ("limit", 409)])
+async def test_a_mirror_failure_maps_to_its_status(client, service, monkeypatch, code, status):
+    from miles.tinker.core.types import MirrorError
+
+    async def refused(*args):
+        raise MirrorError("market said no", code=code)
+
+    monkeypatch.setattr(service, "delete_checkpoint", refused)
+    reply = await client.delete("/api/v1/training_runs/m/checkpoints/weights/x", headers=_headers())
+    assert reply.status_code == status and "said no" in reply.json()["error"]

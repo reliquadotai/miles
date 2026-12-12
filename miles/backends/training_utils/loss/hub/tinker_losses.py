@@ -45,6 +45,13 @@ def _as_tensor_like(values, reference: torch.Tensor) -> torch.Tensor:
     return torch.as_tensor(values, dtype=reference.dtype, device=reference.device)
 
 
+def _sampling_like(values, log_prob: torch.Tensor) -> torch.Tensor:
+    """The sampling logprobs as a tensor; NaN marks a position the verification substituted (``verified``), where
+    the sampler's logprob belongs to another token: there the policy itself, detached, so the ratio is 1."""
+    sampling = _as_tensor_like(values, log_prob)
+    return torch.where(torch.isnan(sampling), log_prob.detach(), sampling)
+
+
 def _local_response_values(args: Namespace, batch: RolloutBatch, values: list) -> list:
     """This rank's zigzag CP shard of each full-length client vector; `rollout_log_probs` arrives pre-sliced."""
     max_seq_lens = batch.get("max_seq_lens", None)
@@ -161,7 +168,7 @@ def importance_sampling_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
+        ratio = torch.exp(log_prob - _sampling_like(sampling_log_prob, log_prob))
         per_datum_losses.append(-(ratio * _as_tensor_like(advantage, log_prob) * mask).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
@@ -184,7 +191,7 @@ def ppo_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
+        ratio = torch.exp(log_prob - _sampling_like(sampling_log_prob, log_prob))
         advantages = _as_tensor_like(advantage, log_prob)
         objective = torch.minimum(ratio * advantages, torch.clamp(ratio, clip_low, clip_high) * advantages)
         per_datum_losses.append(-(objective * mask).sum())
@@ -209,7 +216,7 @@ def cispo_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
+        ratio = torch.exp(log_prob - _sampling_like(sampling_log_prob, log_prob))
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
         per_datum_losses.append(-(coefficient * log_prob * _as_tensor_like(advantage, log_prob) * mask).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
@@ -227,7 +234,7 @@ def gspo_loss_function(
     clip_low = config.get("clip_low_threshold", GSPO_DEFAULTS["clip_low_threshold"])
     clip_high = config.get("clip_high_threshold", GSPO_DEFAULTS["clip_high_threshold"])
     log_probs = _target_logprobs(args, batch, logits)
-    sampling_log_probs = [_as_tensor_like(value, log_prob) for value, log_prob in zip(
+    sampling_log_probs = [_sampling_like(value, log_prob) for value, log_prob in zip(
         batch["rollout_log_probs"], log_probs, strict=True)]
     masks = _local_response_masks(args, batch, log_probs)
     in_ratio = [
@@ -272,7 +279,7 @@ def dro_loss_function(
         _local_response_masks(args, batch, log_probs),
         strict=True,
     ):
-        divergence = log_prob - _as_tensor_like(sampling_log_prob, log_prob)
+        divergence = log_prob - _sampling_like(sampling_log_prob, log_prob)
         objective = log_prob * _as_tensor_like(advantage, log_prob) - 0.5 * beta * divergence**2
         per_datum_losses.append(-(objective * mask).sum())
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)

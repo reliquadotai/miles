@@ -1,6 +1,9 @@
 """Tinker SDK endpoints with JSON/protobuf translation and tenant authentication."""
 
 import asyncio
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 from contextlib import suppress
@@ -9,8 +12,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from miles.tinker.core.future import FAILED, PENDING
-from miles.tinker.core.service import TinkerService
-from miles.tinker.core.types import NotFoundError, OwnershipError, UserInputError
+from miles.tinker.core.service import FinalSaveError, TinkerService
+from miles.tinker.core.types import MirrorError, NotFoundError, OwnershipError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
     decode_create_via_load,
@@ -43,19 +46,68 @@ def _open_with_size(path: str):
     return handle, os.fstat(handle.fileno()).st_size
 
 
+API_KEY_SHA256S_ENV = "RELIQUARY_TINKER_API_KEY_SHA256S"
+
+
+def allowed_key_digests(env=os.environ) -> frozenset[str] | None:
+    """The sha256 of each API key this gateway serves (``RELIQUARY_TINKER_API_KEY_SHA256S``, comma-separated: a
+    Reliquary Tinker order's pod, public, serves its customer's keys only); None when unset (any key, the lab)."""
+    raw = str(env.get(API_KEY_SHA256S_ENV, "")).strip()
+    if not raw:
+        return None
+    return frozenset(d.strip().lower() for d in raw.split(",") if d.strip())
+
+
 def _tenant(request: Request) -> str:
-    """Require X-API-Key or a bearer token to establish the tenant identity."""
+    """Require X-API-Key or a bearer token to establish the tenant identity (and, with an allow list, one of its
+    keys)."""
     key = (
         request.headers.get("x-api-key")
         or (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
     )
     if not key:
         raise UserInputError("missing API key: send it in the X-API-Key header")
+    allowed = request.app.state.allowed_key_digests
+    if allowed is not None and hashlib.sha256(key.encode()).hexdigest() not in allowed:
+        raise OwnershipError("unknown API key")
     return key
 
 
-def build_app(service: TinkerService) -> FastAPI:
+# a proxy (the order's tunnel connects from loopback) names the real client in one of these
+_FORWARDING_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-real-ip", "forwarded")
+
+
+INTERNAL_TOKEN_ENV = "RELIQUARY_TINKER_INTERNAL_TOKEN"
+
+
+def internal_token(env=os.environ) -> str | None:
+    """The pod wrapper's token for ``/internal/*`` (``RELIQUARY_TINKER_INTERNAL_TOKEN``); None disables those routes."""
+    return str(env.get(INTERNAL_TOKEN_ENV, "")).strip() or None
+
+
+def _from_the_wrapper(request: Request, token: str | None) -> bool:
+    if token is None:
+        return False
+    sent = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    return hmac.compare_digest(sent.encode(), token.encode()) and _from_this_host(request)
+
+
+def _from_this_host(request: Request) -> bool:
+    if request.client is None or any(header in request.headers for header in _FORWARDING_HEADERS):
+        return False
+    try:
+        return ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
+
+def build_app(
+    service: TinkerService, *, allowed_keys: frozenset[str] | None = None, internal_token: str | None = None
+) -> FastAPI:
+    """``internal_token`` None: no wrapper token, the internal routes answer 403."""
     app = FastAPI()
+    app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
+    app.state.internal_token = internal_token
 
     @app.exception_handler(UserInputError)
     async def _user_error(request: Request, error: UserInputError):
@@ -68,6 +120,23 @@ def build_app(service: TinkerService) -> FastAPI:
     @app.exception_handler(NotFoundError)
     async def _not_found(request: Request, error: NotFoundError):
         return JSONResponse(status_code=404, content={"error": str(error)})
+
+    @app.exception_handler(MirrorError)
+    async def _mirror_error(request: Request, error: MirrorError):
+        # the market's refusal keeps its status; no answer (transport, 5xx) is a retryable 503
+        status = {"scope": 403, "size": 413}.get(error.code, 409 if error.code else 503)
+        return JSONResponse(status_code=status, content={"error": str(error)})
+
+    @app.post("/internal/final_save")
+    async def final_save(request: Request):
+        """The pod wrapper, once the order stopped: save every live model, then refuse training."""
+        if not _from_the_wrapper(request, app.state.internal_token):
+            return JSONResponse(status_code=403, content={"error": "the pod wrapper's token, from this host only"})
+        try:
+            return {"model_ids": await service.final_save()}
+        except FinalSaveError as error:
+            # the wrapper retries; models already saved are skipped then
+            return JSONResponse(status_code=503, content={"error": str(error)})
 
     @app.get("/api/v1/healthz")
     async def healthz():
