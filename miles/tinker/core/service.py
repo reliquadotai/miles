@@ -560,7 +560,8 @@ class TinkerService:
             queue = self.scheduler.model_queue(record.model_id).queue
             if any(pending.command.op == CommandOp.GATEWAY_SAVE for pending in queue):
                 continue  # one already waits
-            if record.optimizer_steps > record.saved_step and now - record.last_save_at >= AUTO_SAVE_EVERY_S:
+            since = now - max(record.last_save_at, record.last_auto_attempt_at)
+            if record.optimizer_steps > record.saved_step and since >= AUTO_SAVE_EVERY_S:
                 due.append(self._queue_gateway_save(record, "auto"))
         return due
 
@@ -585,6 +586,12 @@ class TinkerService:
         """Stop training, then save each live model as ``final`` unless its latest save holds its last state.
         Returns every live model's id (saved or already current); raises FinalSaveError if any save failed."""
         self.stopped = True
+        # commands parked for a seq id submit now refuses would never run
+        for record in self.models.values():
+            parked = self.scheduler.model_queue(record.model_id).pending_by_seq
+            for command in parked.values():
+                self.futures.fail(command.request_id, _ORDER_STOPPED, "user")
+            parked.clear()
         queued = [(model_id, self._queue_gateway_save(record, "final")) for model_id, record in self.models.items()]
         for _, future in queued:
             await future.settled.wait()
@@ -601,8 +608,11 @@ class TinkerService:
             current, name = record.optimizer_steps == record.saved_step, str(record.optimizer_steps)
         else:
             current, name = record.saved_version == record.weights_version, "final"
-        if current:
+        if current or not record.slot_initialized:
+            # an uninitialized slot holds no weights of this model
             return {"op": "gateway_save", "skipped": True}
+        if kind == "auto":
+            record.last_auto_attempt_at = time.monotonic()
         root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "auto", name))
         fields = dict(
             slot=record.slot,
@@ -642,7 +652,7 @@ class TinkerService:
                     await self._delete_checkpoint(tinker_path, root, name, None)
             except FileNotFoundError:
                 pass  # the customer deleted it
-            except (OSError, ValueError, AssertionError, MirrorError):
+            except (OSError, ValueError, MirrorError):
                 logger.exception(f"could not delete automatic save {tinker_path}; retrying after the next one")
                 return
             record.auto_saves.pop(0)

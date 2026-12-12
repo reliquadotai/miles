@@ -303,3 +303,58 @@ def test_the_token_comes_from_the_environment():
     assert internal_token({"RELIQUARY_TINKER_INTERNAL_TOKEN": " t "}) == "t"
     assert internal_token({"RELIQUARY_TINKER_INTERNAL_TOKEN": ""}) is None
     assert internal_token({}) is None
+
+
+async def test_an_auto_save_waits_behind_the_models_queued_step(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    steps = _Steps(service, model_id)
+    await steps.step()
+    service.backend.calls.clear()
+    # queued in the same tick as the step's commands: the dispatcher has not run any of them yet
+    fb = service.submit("tenant", "forward_backward", fb_payload(model_id, 3, [datum()]))
+    optim = service.submit("tenant", "optim_step", {"model_id": model_id, "seq_id": 4, "adam_params": ADAM})
+    [auto] = service._queue_due_auto_saves(time.monotonic() + AUTO_SAVE_EVERY_S)
+    await asyncio.wait_for(auto.settled.wait(), 2)
+    assert auto.state == DONE
+    for request_id in (fb, optim):
+        assert (await await_settled(service, "tenant", request_id)).state == DONE
+    assert [name for name, _ in service.backend.calls] == ["forward_backward", "optim_step", "export_external"]
+    assert _uploads(mirror) == [(model_id, "auto", "2")], "saved after the step it waited for"
+
+
+async def test_a_failed_auto_save_is_retried_a_period_later(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    await _Steps(service, model_id).step()
+    # trained for hours with no save: due now
+    service.models[model_id].last_save_at -= 10 * AUTO_SAVE_EVERY_S
+    mirror.fail = MirrorError("down")
+    [failed] = service._queue_due_auto_saves(time.monotonic())
+    await asyncio.wait_for(failed.settled.wait(), 2)
+    assert failed.state != DONE
+    mirror.fail = None
+    assert await _due(service, 0) == [], "not retried on the next check"
+    assert await _due(service, AUTO_SAVE_EVERY_S - 5) == [], "no retry before a full period after the attempt"
+    assert len(await _due(service)) == 1
+    assert _uploads(mirror) == [(model_id, "auto", "1")]
+
+
+async def test_final_save_skips_a_model_whose_slot_is_not_initialized(mirrored):
+    service, mirror = mirrored
+    model_id = await created_model(service)
+    await _Steps(service, model_id).step()
+    service.models[model_id].slot_initialized = False
+    assert await service.final_save() == [model_id], "still reported"
+    assert mirror.uploads == [] and not service.backend.named("export_external")
+
+
+async def test_final_save_fails_commands_parked_for_a_refused_seq_id(mirrored):
+    service, _ = mirrored
+    model_id = await created_model(service)
+    # seq 2 waits for seq 1, which the stop will refuse
+    parked = service.submit("tenant", "optim_step", {"model_id": model_id, "seq_id": 2, "adam_params": ADAM})
+    await service.final_save()
+    future = await await_settled(service, "tenant", parked)
+    assert future.state != DONE and "order has stopped" in future.error and future.error_category == "user"
+    assert service.scheduler.model_queue(model_id).pending_by_seq == {}
