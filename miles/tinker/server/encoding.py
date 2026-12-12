@@ -4,17 +4,33 @@ Datums encode input x and explicit target labels t as x + [t[-1]],
 so each output scores logprob(t[i] | x[0..i])."""
 
 import math
+from typing import Literal
 
 import pydantic
 
 import tinker
 from miles.tinker.core.input_validation import validate_save_options, validate_ttl_seconds
-from miles.tinker.core.types import LOSS_INPUT_KEYS, UserInputError
+from miles.tinker.core.types import INTEGER_LOSS_INPUTS, LOSS_INPUT_KEYS, UserInputError
 from tinker import types as tinker_types
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # the SDK release whose request models and semantics this gateway is written and tested against
-TINKER_SDK_VERSION = "0.36.0"
+TINKER_SDK_VERSION = "0.42.0"
+# client SDKs served: 0.36.0 differs from 0.42.0 only by its legacy load_weights addressing, kept below
+CLIENT_SDK_VERSIONS = ("0.36.0", TINKER_SDK_VERSION)
+
+
+class LegacyLoadWeightsRequest(pydantic.BaseModel):
+    """0.36.0's load into an existing model (after create_model), gone from the 0.42.0 request model."""
+
+    model_config = pydantic.ConfigDict(extra="forbid", protected_namespaces=())
+    model_id: str
+    seq_id: int | None = None
+    path: str
+    optimizer: bool
+    optimizer_config: dict | None = None
+    weights_access_token: str | None = None
+    type: Literal["load_weights"] = "load_weights"
 
 # JSON-wire request models; forward_backward travels as protobuf and its datums
 # are checked in build_datum instead
@@ -49,7 +65,7 @@ def validate_sdk_version(payload) -> None:
     """Other SDK versions send fields and semantics this gateway was not written for."""
     # compared before the strict model, which would reject a newer SDK's added fields with a less useful error
     client_version = payload.get("sdk_version") if isinstance(payload, dict) else None
-    if client_version != TINKER_SDK_VERSION:
+    if client_version not in CLIENT_SDK_VERSIONS:
         raise UserInputError(
             f"Tinker SDK version mismatch: client is {client_version}, this gateway serves the "
             f"tinker=={TINKER_SDK_VERSION} wire schema; install that exact version"
@@ -86,7 +102,11 @@ def validate_age_recipients(recipients: list[str]) -> None:
 
 
 def validate_create_model(payload: dict) -> None:
-    request = validate_against_sdk(tinker_types.CreateModelRequest, payload)
+    # The SDK has no full-training creation helper: ``parameterization`` is this gateway's extension, checked
+    # against the trainer mode by the service; the remaining fields are the SDK's.
+    request = validate_against_sdk(
+        tinker_types.CreateModelRequest, {k: v for k, v in payload.items() if k != "parameterization"}
+    )
     validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
 
 
@@ -100,6 +120,11 @@ def validate_sample_options(request) -> None:
         "record_stability_info": request.record_stability_info,
     }
     for field, requested in unsupported.items():
+        if requested and field == "record_stability_info":
+            raise UserInputError(
+                "record_stability_info is not supported by this gateway, so neither is loss_fn 'stable_reinforce'; "
+                "train with importance_sampling, ppo, cispo or gspo"
+            )
         if requested:
             raise UserInputError(f"{field} is not supported by this gateway")
 
@@ -123,6 +148,31 @@ def decode_command(op: str, payload: dict) -> tuple[str, dict]:
         return op, envelope | {"validation_error": str(error)}
 
 
+def _legacy_load(payload: dict) -> dict:
+    """0.36.0's load into a model made by create_model; 0.42.0 loads only through decode_create_via_load."""
+    request = validate_against_sdk(LegacyLoadWeightsRequest, payload)
+    if request.optimizer_config is not None:
+        raise UserInputError("optimizer_config only configures a model created by load_weights, not an existing one")
+    return {"path": request.path, "optimizer": request.optimizer, "weights_access_token": request.weights_access_token}
+
+
+def decode_create_via_load(payload: dict) -> dict:
+    """0.42.0 creates a training model by loading a checkpoint into it (the model's first request)."""
+    request = validate_against_sdk(tinker_types.LoadWeightsRequest, payload)
+    if request.optimizer_config is not None:
+        validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
+    if request.user_metadata is not None:
+        raise UserInputError("user_metadata is not supported by this gateway")
+    return {
+        "session_id": request.session_id,
+        "model_seq_id": request.model_seq_id,
+        "base_model": request.base_model,
+        "path": request.path,
+        "optimizer": request.optimizer,
+        "weights_access_token": request.weights_access_token,
+    }
+
+
 def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
     if op == "forward_backward":
         fb_input = payload["forward_backward_input"]
@@ -136,6 +186,9 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
             "loss_fn_config": fb_input.get("loss_fn_config") or {},
         }
         return ("forward_only" if payload.get("forward_only") else op), decoded
+    if op == "load_state":
+        # the 0.42.0 request model has no envelope: what reaches here is 0.36.0's load
+        return op, decoded | _legacy_load(payload)
     request = validate_against_sdk(REQUEST_TYPES[op], payload)
     if op == "optim_step":
         validate_plain_adam("optim_params", request.optim_params, tinker_types.AdamParams)
@@ -144,16 +197,6 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
     if op == "save_state":
         validate_save_options(request.ttl_seconds, request.user_metadata)
         return op, decoded | {"name": request.path, "overwrite": request.overwrite, "ttl_seconds": request.ttl_seconds}
-    if op == "load_state":
-        if request.optimizer_config is not None:
-            raise UserInputError(
-                "optimizer_config is not supported: this gateway does not create models via load_weights"
-            )
-        return op, decoded | {
-            "path": request.path,
-            "optimizer": request.optimizer,
-            "weights_access_token": request.weights_access_token,
-        }
     if op == "save_weights_for_sampler":
         validate_save_options(request.ttl_seconds, request.user_metadata)
         return op, decoded | {"sampler_path": request.path, "ttl_seconds": request.ttl_seconds}
@@ -196,7 +239,9 @@ def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) ->
     datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
     for wire_key, datum_key in LOSS_INPUT_KEYS.items():
         if wire_key in inputs:
-            datum[datum_key] = [float(value) for value in inputs[wire_key]]
+            # integer inputs are kept as sent: validation refuses a float key (its low bits are already lost)
+            values = inputs[wire_key]
+            datum[datum_key] = list(values) if wire_key in INTEGER_LOSS_INPUTS else [float(v) for v in values]
     return datum
 
 
@@ -256,7 +301,11 @@ def render_result(result: dict) -> dict:
             "type": "forward_backward",
             "loss_fn_output_type": "ArrayRecord",
             "loss_fn_outputs": [
-                {"loss:sum": _tensor_json([output["loss"]]), "logprobs": _tensor_json(output["logprobs"])}
+                {
+                    "loss:sum": _tensor_json([output["loss"]]),
+                    "logprobs": _tensor_json(output["logprobs"]),
+                    **{key: _tensor_json(output[key], dtype) for key, dtype in EXTRA_OUTPUTS.items() if key in output},
+                }
                 for output in outputs
             ],
             "metrics": {"loss:sum": float(sum(output["loss"] for output in outputs))},
@@ -291,11 +340,17 @@ def render_result(result: dict) -> dict:
     if op == "save_weights_external":
         return {"type": "save_weights_external", "path": result["path"], "size_bytes": result["size_bytes"]}
     if op == "load_state":
-        return {"type": "load_weights"}
+        # a create-via-load names the model it made (the SDK derives the same id)
+        return {"type": "load_weights"} | {key: result[key] for key in ("model_id", "path") if key in result}
     if op == "optim_step":
         return {"type": "optim_step", "metrics": result["metrics"]}
     raise AssertionError(f"unrenderable result op {op!r}")
 
 
-def _tensor_json(values: list[float]) -> dict:
-    return {"dtype": "float32", "shape": [len(values)], "data": values}
+# optional per-datum loss outputs (gumbel_match) and their wire dtype
+EXTRA_OUTPUTS = {"vstar": "int64", "match": "float32", "gap": "float32", "stochastic": "float32", "gate": "float32",
+                 "drawn": "float32"}
+
+
+def _tensor_json(values: list[float], dtype: str = "float32") -> dict:
+    return {"dtype": dtype, "shape": [len(values)], "data": values}

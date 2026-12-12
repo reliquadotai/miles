@@ -58,6 +58,10 @@ class ModelRequestQueue:
                 pending.outputs = [None] * len(pending.datums)
             self.queue.append(pending)
 
+    def append_gateway(self, command: Command) -> None:
+        """The gateway's own barrier, behind every command already queued."""
+        self.queue.append(PendingRequest(command=command))
+
     def open_batch_run(self) -> list[PendingRequest]:
         """The leading run of batch-op commands; their datums are all issuable."""
         run = []

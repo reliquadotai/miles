@@ -538,6 +538,10 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "adapter_slots",
             "loss_weights",
             "advantages",
+            "draw_keys",
+            "draw_mask",
+            "draw_temperature",
+            "sequence_ratio_mask",
             "target_tokens",
         ]:
             if key not in data:

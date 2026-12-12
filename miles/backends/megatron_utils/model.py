@@ -243,7 +243,8 @@ def setup_model_and_optimizer(
 
         setup_optimizer_state_streaming(args, optimizer)
 
-    opt_param_scheduler = get_optimizer_param_scheduler(args, optimizer)
+    # Tinker clients supply Adam settings per step and have no fixed rollout count.
+    opt_param_scheduler = None if getattr(args, "tinker_full_training", False) else get_optimizer_param_scheduler(args, optimizer)
     return model, optimizer, opt_param_scheduler
 
 
@@ -501,6 +502,10 @@ def run_forward_backward_pass(
                 "opd_reverse_kl",
                 "rollout_mask_sums",
                 "loss_weights",
+                "draw_keys",
+                "draw_mask",
+                "draw_temperature",
+                "sequence_ratio_mask",
                 "target_tokens",
                 "sample_indices",
                 *sampling_mask_keys,
@@ -547,9 +552,15 @@ def run_forward_backward_pass(
             if (x := batch["multimodal_train_inputs"]) is not None:
                 forward_kwargs.update(x)
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
+            from miles.backends.training_utils.loss.hub.gumbel_match import fp32_output_layer
+
+            with fp32_output_layer(model, enabled=batch.get("loss_fn") in ("gumbel_match", "reliquary_gate")):
+                output_tensor = model(
+                    **forward_kwargs,
+                    # v* is decided on fp32 logits: their bf16 rounding flips Gumbel picks
+                    fp32_output=batch.get("loss_fn") in ("gumbel_match", "reliquary_gate")
+                    or args.loss_type not in ("policy_loss", "sft_loss", "score_centering"),
+                )
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage

@@ -27,6 +27,7 @@ from miles.tinker.runtime import (
     delete_retired_adapters,
     resolve_adapter,
     resolve_checkpoint_files,
+    restore_retired_adapter,
 )
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
 
@@ -96,9 +97,17 @@ class FakeBackend:
         return self.dead
 
     async def load_slot(self, slot, rank, alpha, source=None):
-        return self._record("load_slot", slot=slot, rank=rank, alpha=alpha, source=source)
+        claimed = self.__dict__.setdefault("_claimed_slots", set())
+        if source is not None and slot not in claimed:
+            # as MultiLoRATrainRayActor.load_slot: a checkpoint lands in a slot create_model claimed
+            raise KeyError(slot)
+        failure = self._record("load_slot", slot=slot, rank=rank, alpha=alpha, source=source)
+        if failure is None:
+            claimed.add(slot)
+        return failure
 
     async def unload_slot(self, slot):
+        self.__dict__.setdefault("_claimed_slots", set()).discard(slot)
         return self._record("unload_slot", slot=slot)
 
     async def forward_backward(self, batch_id, slot_datums, loss_fn, loss_fn_config):
@@ -145,6 +154,7 @@ class FakeBackend:
 
     commit_adapter = staticmethod(commit_adapter)
     delete_retired_adapters = staticmethod(delete_retired_adapters)
+    restore_retired_adapter = staticmethod(restore_retired_adapter)
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)

@@ -1,6 +1,7 @@
 """Translate gateway datums to trainer batches and sampling requests to SGLang."""
 
 import asyncio
+import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
@@ -18,14 +19,18 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     format_sglang_lora_name,
     lock_checkpoint_root,
     resolve_adapter_dir,
+    restore_retired_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
     read_parametrization,
 )
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
+from miles.tinker.core.gate_ledger import record_step_verdicts
+from miles.tinker.core.gate_window import GateWindow, step_gate_metrics
 from miles.tinker.core.types import OwnershipError, UserInputError
-from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME
+from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME, list_checkpoint_files
+from miles.tinker.server.encoding import EXTRA_OUTPUTS
 from miles.utils import object_store
 from miles.utils.http_utils import post
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE, HfLoraTargets
@@ -33,7 +38,15 @@ from miles.utils.lora.utils import matches_lora_target
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # internal datum key -> trainer batch key
-DATUM_TO_BATCH_KEYS = {"weights": "loss_weights", "advantages": "advantages", "sampling_logprobs": "rollout_log_probs"}
+DATUM_TO_BATCH_KEYS = {
+    "weights": "loss_weights",
+    "advantages": "advantages",
+    "sampling_logprobs": "rollout_log_probs",
+    "draw_keys": "draw_keys",
+    "draw_mask": "draw_mask",
+    "draw_temperature": "draw_temperature",
+    "sequence_ratio_mask": "sequence_ratio_mask",
+}
 
 
 def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
@@ -68,6 +81,10 @@ def _build_train_data(slot_datums: list) -> dict:
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
     """The gateway is the committer of every adapter dir under its checkpoint root."""
     commit_adapter_dir(Path(root), name, written, overwrite=overwrite)
+
+
+def restore_retired_adapter(root: str, name: str, commit_id: str) -> bool:
+    return restore_retired_adapter_dir(Path(root), name, commit_id)
 
 
 def delete_retired_adapters(root: str) -> None:
@@ -112,6 +129,26 @@ def resolve_adapter(root: str, name: str, tenant: str, model_id: str) -> dict | 
     }
 
 
+def resolve_full_checkpoint(root: str, name: str, tenant: str, model_id: str) -> dict | None:
+    """A committed full checkpoint (``is_lora`` false); a LoRA one is refused on this gateway."""
+    try:
+        committed = resolve_adapter_dir(Path(root), name, tenant=tenant)
+        if committed is None:
+            return None
+        parametrization = json.loads((committed.path / PARAMETRIZATION_FILENAME).read_text())
+    except AdapterOwnershipError as error:
+        raise OwnershipError(f"checkpoint {name!r} does not belong to this tenant") from error
+    except (OSError, ValueError) as error:
+        raise UserInputError(f"cannot read checkpoint {name!r}: {error}") from error
+    if parametrization.get("is_lora", True):
+        raise UserInputError(f"checkpoint {name!r} is a LoRA checkpoint; this gateway trains full models")
+    return {
+        "path": str(committed.path),
+        "lora_name": format_sglang_lora_name(model_id, name, committed.commit_id),
+        "parametrization": parametrization,
+    }
+
+
 def resolve_checkpoint_files(root: str, name: str, tenant: str | None) -> dict | None:
     """A committed checkpoint's physical dir, commit id and the files a client may download (not the
     gateway-private tenant.json); None when it does not exist or was written before commits. ``tenant`` None skips
@@ -124,7 +161,7 @@ def resolve_checkpoint_files(root: str, name: str, tenant: str | None) -> dict |
         raise OwnershipError(f"checkpoint {name!r} does not belong to this tenant") from error
     if committed is None:
         return None
-    files = sorted(p.name for p in committed.path.iterdir() if p.is_file() and p.name != TENANT_FILENAME)
+    files = list_checkpoint_files(committed.path, private={TENANT_FILENAME})
     return {"path": str(committed.path), "commit_id": committed.commit_id, "files": files}
 
 
@@ -167,11 +204,17 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(
+        self, trainer, router_url: str | None, lora_layout: HfLoraTargets | None = None, dp_size: int = 1, *,
+        full_training: bool = False,
+    ) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+        self.full_training = full_training
+        # reliquary_gate verdicts since each slot's last optim_step: groups are judged and backed out there
+        self.gate_window = GateWindow()
 
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)
@@ -180,9 +223,11 @@ class MilesBackend:
         return await self.trainer.has_errored_cell()
 
     async def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
+        self.gate_window.clear(slot)
         return _slot_failure(await self.trainer.load_slot(slot, rank, alpha, source=source))
 
     async def unload_slot(self, slot: int) -> dict | None:
+        self.gate_window.clear(slot)
         return _slot_failure(await self.trainer.unload_slot(slot))
 
     async def forward_backward(
@@ -199,6 +244,10 @@ class MilesBackend:
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
         train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
+        if self.full_training:
+            if any(slot != 0 for slot, _ in slot_datums):
+                raise UserInputError("full training has one model in slot zero")
+            del train_data["adapter_slots"]
         train_data["loss_fn"] = loss_fn
         train_data["loss_fn_config"] = loss_fn_config
         worker_results = await self._call_trainer(method, batch_id, train_data)
@@ -212,8 +261,14 @@ class MilesBackend:
                     by_index[index] = {
                         "loss": float(datum_output["loss"]),
                         "logprobs": datum_output["logprobs"].tolist(),
+                        **{key: datum_output[key].tolist() for key in EXTRA_OUTPUTS if key in datum_output},
                     }
-        return [by_index[index] for index in range(len(slot_datums))]
+        outputs = [by_index[index] for index in range(len(slot_datums))]
+        if loss_fn == "reliquary_gate":
+            if method == "forward_backward":
+                for slot in {slot for slot, _ in slot_datums}:
+                    self.gate_window.record(slot, batch_id, slot_datums, outputs, loss_fn_config)
+        return outputs
 
     async def _call_trainer(self, method: str, batch_id: int, train_data: dict) -> list:
         store = object_store.get_instance()
@@ -226,8 +281,27 @@ class MilesBackend:
             store.remove(data_ref)
 
     async def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
-        worker_results = await self.trainer.optim_step(adam_params_by_slot=adam_params_by_slot)
-        return worker_results[0]
+        """Back out every rejected reliquary_gate group first (``GateWindow``); a slot whose back-out fails is not
+        stepped (its error closes the model: gradients of a rejected group must never be applied)."""
+        failed, gate_metrics, plans = {}, {}, {}
+        for slot in adam_params_by_slot:
+            plan = plans[slot] = self.gate_window.plan(slot)
+            self.gate_window.clear(slot)
+            for batch_id, datums, config in plan.replays:
+                result = await self._execute_batch("forward_backward", batch_id, datums, "reliquary_gate", config)
+                if isinstance(result, dict) and "error" in result:
+                    failed[slot] = {"error": f"group back-out failed: {result['error']}"}
+                    break
+            gate_metrics[slot] = step_gate_metrics(plan)
+        stepped = {slot: adam for slot, adam in adam_params_by_slot.items() if slot not in failed}
+        results = dict(failed)
+        if stepped:
+            worker_results = await self.trainer.optim_step(adam_params_by_slot=stepped)
+            for slot, outcome in worker_results[0].items():
+                results[slot] = outcome if "error" in outcome else outcome | gate_metrics.get(slot, {})
+        for slot, plan in plans.items():
+            record_step_verdicts(slot, plan.rows, results[slot])
+        return results
 
     async def save_slot(
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
@@ -276,6 +350,7 @@ class MilesBackend:
 
     commit_adapter = staticmethod(commit_adapter)
     delete_retired_adapters = staticmethod(delete_retired_adapters)
+    restore_retired_adapter = staticmethod(restore_retired_adapter)
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)
@@ -283,14 +358,21 @@ class MilesBackend:
     # -------- sampling --------
 
     async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+        if self.router_url is None:
+            return {"error": "this gateway runs without inference engines: sample from the exported weights "
+                             "(save_weights_for_sampler) with your own engine"}
         request = self._generate_request(payload, lora_name, lora_path)
         try:
             responses = await asyncio.gather(
                 *[
                     post(f"{self.router_url}/generate", _with_sample_seed(request, index))
                     for index in range(payload["num_samples"])
-                ]
+                ],
+                return_exceptions=True,
             )
+            for response in responses:
+                if isinstance(response, BaseException):
+                    raise response
         except httpx.HTTPStatusError as error:
             if 400 <= error.response.status_code < 500 and error.response.status_code not in (408, 429):
                 raise UserInputError(error.response.text) from error

@@ -1,0 +1,191 @@
+"""Reliquary Tinker mode: the gateway's ``sample`` served by the miners of a ``tinker:<base>`` market.
+
+``MarketBackend`` wraps the training backend and replaces only ``sample``:
+
+* the sampler adapter (the committed export ``lora_path``) is packed as one uncompressed tar, named by its sha256 and
+  served by this gateway at ``<public_url>/market/adapters/<sha256>`` (every run is public: miners need the weights);
+* the job's nonce is ``HMAC(secret, job id)``: only this gateway can key the draw, so no miner precomputes it;
+* the job goes to the market (``POST /tinker/jobs``) and its result is long-polled (``GET .../result``);
+* each returned sequence carries the draw keys THIS gateway derives from the nonce (``draw_keys``), never the
+  miner's, and who drew it (``draw_meta``): the service registers it, and the training forward that uses it verifies
+  it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay).
+
+Not served through the market: prompt logprobs (no prefill path on the miners) and string stop sequences (the draw
+is over tokens: stop token ids only).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import io
+import logging
+import os
+import tarfile
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import httpx
+
+from miles.tinker.core.types import UserInputError
+
+logger = logging.getLogger(__name__)
+
+RESULT_POLL_S = 20.0
+SAMPLE_TIMEOUT_S = 900.0
+VERDICT_FLUSH_S = 10.0
+
+
+def pack_adapter(path: str) -> bytes:
+    """The adapter dir as a deterministic tar (sorted names, zero mtimes): one export, one sha256."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for file in sorted(p for p in Path(path).rglob("*") if p.is_file()):
+            info = tarfile.TarInfo(str(file.relative_to(path)))
+            info.size = file.stat().st_size
+            info.mtime = 0
+            with file.open("rb") as handle:
+                tar.addfile(info, handle)
+    return buf.getvalue()
+
+
+def job_nonce(secret: bytes, job_id: str) -> str:
+    return hmac.new(secret, job_id.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _draw_keys(nonce: str, rollout_index: int, length: int) -> list[int]:
+    from reliquary.tinker_market.miner import draw_keys
+
+    return draw_keys(nonce, rollout_index, length)
+
+
+class MarketBackend:
+    def __init__(self, backend, *, market_url: str, token: str, secret: bytes, public_url: str,
+                 http: httpx.AsyncClient | None = None, sample_timeout_s: float = SAMPLE_TIMEOUT_S,
+                 draw_keys: Callable[[str, int, int], list[int]] = _draw_keys,
+                 now: Callable[[], float] = time.monotonic) -> None:
+        self._backend = backend
+        self.market_url = market_url.rstrip("/")
+        self.public_url = public_url.rstrip("/")
+        self._headers = {"Authorization": f"Bearer {token}"}
+        self._secret = secret
+        # Every sample call holds a connection for its long-poll: an RL step's thousands of calls must never wait
+        # for a pooled one (httpx's default 100 connections and pool timeout failed them, "market unreachable").
+        self._http = http or httpx.AsyncClient(
+            timeout=httpx.Timeout(RESULT_POLL_S + 30, pool=None),
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=512))
+        self.sample_timeout_s = sample_timeout_s
+        self._draw_keys = draw_keys
+        self._now = now
+        self.adapters: dict[str, bytes] = {}          # sha256 -> tar, served to miners
+        self._packed: dict[str, str] = {}             # adapter path -> sha256
+
+    def __getattr__(self, name):
+        return getattr(self._backend, name)
+
+    def _adapter(self, lora_path: str | None) -> dict | None:
+        if lora_path is None:
+            return None
+        sha = self._packed.get(lora_path)
+        if sha is None:
+            blob = pack_adapter(lora_path)
+            sha = hashlib.sha256(blob).hexdigest()
+            self.adapters[sha] = blob
+            self._packed[lora_path] = sha
+        return {"sha256": sha, "url": f"{self.public_url}/market/adapters/{sha}"}
+
+    async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+        if payload.get("prompt_logprobs") or payload.get("topk_prompt_logprobs"):
+            raise UserInputError("prompt logprobs are not served by the sample market")
+        params = payload["sampling_params"]
+        stop = params.get("stop")
+        if stop is not None and stop != [] and not all(isinstance(s, int) for s in stop):
+            raise UserInputError("the sample market stops on token ids only (stop=[ids])")
+        temperature = params.get("temperature")
+        temperature = 1.0 if temperature is None else float(temperature)
+        if not temperature > 0:
+            raise UserInputError("the sample market needs a positive temperature")
+        job_id = uuid.uuid4().hex
+        nonce = job_nonce(self._secret, job_id)
+        job = {"job_id": job_id, "prompt_tokens": list(payload["prompt_tokens"]),
+               "num_samples": int(payload.get("num_samples", 1)), "max_tokens": int(params["max_tokens"]),
+               "temperature": temperature, "stop": list(stop or []), "adapter": self._adapter(lora_path),
+               "nonce": nonce}
+        try:
+            reply = await self._http.post(f"{self.market_url}/tinker/jobs", json=job, headers=self._headers)
+            if reply.status_code != 200:
+                return {"error": f"market refused the job: {reply.text}"}
+            deadline = self._now() + self.sample_timeout_s
+            while True:
+                if self._now() > deadline:
+                    await self._http.delete(f"{self.market_url}/tinker/jobs/{job_id}", headers=self._headers)
+                    return {"error": "no miner answered in time"}
+                reply = await self._http.get(f"{self.market_url}/tinker/jobs/{job_id}/result",
+                                             params={"wait_s": RESULT_POLL_S}, headers=self._headers)
+                result = reply.json()
+                if result.get("state") == "done":
+                    break
+                if result.get("state") == "failed":
+                    return {"error": f"sample job failed: {result.get('error')}"}
+                if reply.status_code != 200:
+                    return {"error": f"market: {result}"}
+        except httpx.HTTPError as error:
+            return {"error": f"market unreachable: {error}"}
+        sequences = []
+        for index, seq in enumerate(result["sequences"]):
+            tokens = list(seq["tokens"])
+            sequences.append({"tokens": tokens, "logprobs": list(seq["logprobs"]),
+                              "stop_reason": seq["stop_reason"],
+                              "draw_keys": self._draw_keys(nonce, index, len(tokens)),
+                              "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}})
+        return {"sequences": sequences}
+
+    async def forward_verdicts(self, take: Callable[[], list[dict]],
+                               sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """Posts the service's sample verdicts to the market every ``VERDICT_FLUSH_S`` (kept on failure)."""
+        pending: list[dict] = []
+        while True:
+            await sleep(VERDICT_FLUSH_S)
+            pending.extend(take())
+            if not pending:
+                continue
+            try:
+                reply = await self._http.post(f"{self.market_url}/tinker/verdicts", json={"verdicts": pending},
+                                              headers=self._headers)
+                if reply.status_code == 200:
+                    pending = []
+            except httpx.HTTPError as error:
+                logger.warning("verdicts not delivered (%s); kept for the next flush", error)
+
+
+def drain(queue) -> Callable[[], list[dict]]:
+    def take() -> list[dict]:
+        out = []
+        while queue:
+            out.append(queue.popleft())
+        return out
+
+    return take
+
+
+def mount_adapter_route(app, market: MarketBackend) -> None:
+    """``GET /market/adapters/{sha256}``: the tar of an adapter this gateway sent to the market."""
+    from fastapi import Response
+
+    @app.get("/market/adapters/{sha256}")
+    async def adapter(sha256: str):
+        blob = market.adapters.get(sha256)
+        if blob is None:
+            return Response(status_code=404)
+        return Response(blob, media_type="application/x-tar")
+
+
+def market_settings() -> tuple[str, bytes]:
+    token = os.environ.get("RELIQUARY_TINKER_MARKET_TOKEN", "")
+    secret = os.environ.get("RELIQUARY_TINKER_NONCE_SECRET", "")
+    if not token or len(secret) < 32:
+        raise ValueError("Tinker mode needs RELIQUARY_TINKER_MARKET_TOKEN and RELIQUARY_TINKER_NONCE_SECRET "
+                         "(32+ characters)")
+    return token, secret.encode()

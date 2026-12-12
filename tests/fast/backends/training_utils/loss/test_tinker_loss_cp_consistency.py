@@ -71,6 +71,8 @@ def _make_datums(shapes: list[tuple[int, int]]) -> list[dict]:
                 unconcat_tokens=torch.randint(0, VOCAB_SIZE, (total_length,), generator=g),
                 target_tokens=torch.randint(0, VOCAB_SIZE, (response_length,), generator=g).tolist(),
                 advantages=randn(response_length).tolist(),
+                # gspo's sequence ratio skips the first target (a prompt token); it must span every CP shard
+                sequence_ratio_mask=[0.0] + [1.0] * (response_length - 1) if response_length > 1 else [1.0],
                 loss_weights=(randn(response_length).abs() + 0.5).tolist(),
                 rollout_log_probs=randn(response_length) * 2 - 3,
                 loss_mask=loss_mask,
@@ -88,6 +90,7 @@ def _batch(datums: list[dict], rollout_log_probs: list, loss_fn: str) -> dict:
         "total_lengths": [d["unconcat_tokens"].numel() for d in datums],
         "response_lengths": [len(d["target_tokens"]) for d in datums],
         "advantages": [d["advantages"] for d in datums],
+        "sequence_ratio_mask": [d["sequence_ratio_mask"] for d in datums],
         "loss_weights": [d["loss_weights"] for d in datums],
         "rollout_log_probs": rollout_log_probs,
         "loss_masks": [d["loss_mask"] for d in datums],
@@ -196,6 +199,6 @@ def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]]) -> 
 
 
 @pytest.mark.parametrize("recompute", [False, True], ids=["direct", "recompute"])
-@pytest.mark.parametrize("loss_fn", ["importance_sampling", "cross_entropy"])
+@pytest.mark.parametrize("loss_fn", ["importance_sampling", "cross_entropy", "gspo"])
 def test_tinker_cp4_matches_cp1(loss_fn: str, recompute: bool) -> None:
     run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=DATUM_SHAPES, recompute=recompute), world_size=4)

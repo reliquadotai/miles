@@ -109,10 +109,10 @@ def test_a_non_adam_model_is_rejected(optimizer_config):
 
 
 def test_load_state_rejects_an_optimizer_config():
-    """optimizer_config on load_weights only configures create-via-load, which this gateway does not serve."""
+    """optimizer_config on load_weights only configures a model the load creates (SDK 0.42), not an existing one."""
     payload = {"model_id": "m", "seq_id": 1, "path": "tinker://x/weights/y", "optimizer": False}
     _, decoded = decode_command("load_state", payload | {"optimizer_config": {"type": "adamw"}})
-    assert "does not create models via load_weights" in decoded["validation_error"]
+    assert "not an existing one" in decoded["validation_error"]
 
 
 def test_lax_wire_values_are_read_as_the_sdk_parses_them():

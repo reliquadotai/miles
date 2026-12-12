@@ -37,7 +37,7 @@ class BatchUnit:
 class BarrierUnit:
     """One barrier call after all preceding batch requests in its model queue finish."""
 
-    op: CommandOp  # OPTIM_STEP | SAVE_STATE | LOAD_STATE | SAVE_WEIGHTS_FOR_SAMPLER
+    op: CommandOp  # OPTIM_STEP | SAVE_STATE | LOAD_STATE | SAVE_WEIGHTS_* | GATEWAY_SAVE
     entries: list[tuple[ModelRequestQueue, PendingRequest]]
 
 

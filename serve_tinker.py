@@ -13,8 +13,11 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
+from miles.tinker.full_training import FullTrainingBackend
+from miles.tinker.market_sampler import MarketBackend, drain, market_settings, mount_adapter_route
+from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
-from miles.tinker.server.app import build_app
+from miles.tinker.server.app import build_app, internal_token
 from miles.tinker.server.encoding import assert_installed_sdk_version
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
@@ -29,13 +32,13 @@ logger = logging.getLogger(__name__)
 
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
-    assert args.multi_lora, "serve_tinker requires --multi-lora-n-adapters > 0"
+    assert args.tinker_full_training or args.multi_lora, "select --tinker-full-training or --multi-lora-n-adapters"
     validate_tinker_args(args)
     trainer_configs = compute_trainer_configs(args)
     [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
     ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
     assert ckpt_load_config is not None
-    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must start from the same HF checkpoint"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
@@ -64,7 +67,9 @@ async def serve(args, *, disposer: Disposer):
         ckpt_load_config=ckpt_load_config,
     )
 
-    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+    # --debug-train-only: no SGLang (the miners sample from exported weights); the controller's init is a no-op
+    if args.starts_inference_engines:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
     inference_controller = create_inference_controller_handle(capability=capability)
     await inference_controller.init()
     disposer.add(inference_controller)
@@ -80,9 +85,11 @@ async def serve(args, *, disposer: Disposer):
     lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
     config = GatewayConfig(
         base_model=args.tinker_base_model or args.hf_checkpoint,
-        n_slots=args.multi_lora_n_adapters,
+        n_slots=1 if args.tinker_full_training else args.multi_lora_n_adapters,
+        full_training=args.tinker_full_training,
         checkpoint_root=args.tinker_checkpoint_root,
         public_url=args.tinker_public_url,
+        verify_samples=args.tinker_market_url is not None,
         vocab_size=hf_config.vocab_size,
         exports_tinker_names=bool(lora_layout.tinker_name_renames),
         max_tokens_per_datum=max_tokens_per_datum,
@@ -92,29 +99,58 @@ async def serve(args, *, disposer: Disposer):
         experts_shared_outer_loras=args.experts_shared_outer_loras,
         base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
         max_lora_rank=args.lora_rank,
-        trains_attn="attn" in args.tinker_lora_groups,
-        trains_mlp="mlp" in args.tinker_lora_groups,
-        trains_unembed="unembed" in args.tinker_lora_groups,
+        trains_attn=args.tinker_full_training or "attn" in args.tinker_lora_groups,
+        trains_mlp=args.tinker_full_training or "mlp" in args.tinker_lora_groups,
+        trains_unembed=args.tinker_full_training or "unembed" in args.tinker_lora_groups,
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    router_url = (
+        f"http://{args.sglang_router_ip}:{args.sglang_router_port}" if args.starts_inference_engines else None
+    )
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
         args.raw_megatron.base_args["tensor_model_parallel_size"]
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+    if args.tinker_full_training:
+        backend = FullTrainingBackend(
+            trainer,
+            router_url,
+            dp_size=dp_size,
+            inference_controller=inference_controller if args.starts_inference_engines else None,
+            base_checkpoint=args.hf_checkpoint,
+        )
+        await backend.pin_snapshot(None, None)
+    else:
+        backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size)
+    market = mirror = None
+    if args.tinker_market_url is not None:
+        assert not args.tinker_full_training, "Tinker mode serves LoRA training"
+        assert args.tinker_public_url, "Tinker mode needs --tinker-public-url: miners fetch adapters there"
+        token, secret = market_settings()
+        backend = market = MarketBackend(backend, market_url=args.tinker_market_url, token=token, secret=secret,
+                                         public_url=args.tinker_public_url)
+        # named saves are acknowledged once in the order's bucket (the market grants the URLs)
+        task_id = args.tinker_task_id or task_id_from_market_url(args.tinker_market_url)
+        assert task_id, "Tinker mode needs --tinker-task-id (or a market URL ending in /rl/<task_id>/trainer)"
+        mirror = CheckpointMirror(args.tinker_market_url, token, task_id=task_id)
+    service = TinkerService(backend, config, mirror=mirror)
+    app = build_app(service, internal_token=internal_token())
+    if market is not None:
+        mount_adapter_route(app, market)
 
     server = uvicorn.Server(
-        uvicorn.Config(
-            build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
-        )
+        uvicorn.Config(app, host=args.tinker_server_host, port=args.tinker_server_port, log_level="info")
     )
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
+    if market is not None:
+        verdict_task = asyncio.create_task(market.forward_verdicts(drain(service.sample_verdicts)))
+        verdict_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
+            "verdict forwarding stopped: %s", task.exception()))
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:

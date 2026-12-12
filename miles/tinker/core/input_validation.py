@@ -1,7 +1,7 @@
 import math
 import re
 
-from miles.tinker.core.types import LOSS_FN_INPUTS, LOSS_INPUT_KEYS, CommandOp, GatewayConfig, UserInputError
+from miles.tinker.core.types import INTEGER_LOSS_INPUTS, LOSS_FN_INPUTS, LOSS_INPUT_KEYS, CommandOp, GatewayConfig, UserInputError
 
 
 def validate_model_config(lora_config: dict, config: GatewayConfig) -> None:
@@ -43,13 +43,22 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
         config_keys = {
             "ppo": ("clip_low_threshold", "clip_high_threshold"),
             "cispo": ("clip_low_threshold", "clip_high_threshold"),
+            "gspo": ("clip_low_threshold", "clip_high_threshold"),
             "dro": ("beta",),
+            "gumbel_match": ("temperature",),
+            "reliquary_gate": ("temperature", "min_match", "terminal_check"),
         }.get(payload["loss_fn"], ())
         for key in config_keys:
             if key in loss_fn_config:
                 value = loss_fn_config[key]
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+        if payload["loss_fn"] == "reliquary_gate" and "replay" in loss_fn_config:
+            # back-out replays skip verification: only the gateway issues them, at optim_step
+            raise UserInputError("loss_fn_config['replay'] is reserved to the gateway's group back-out")
+        temperature = loss_fn_config.get("temperature")
+        if payload["loss_fn"] in ("gumbel_match", "reliquary_gate") and temperature is not None and not temperature > 0:
+            raise UserInputError("loss_fn_config['temperature'] must be positive")
     total_tokens = 0
     for index, datum in enumerate(datums):
         validate_token_ids(datum["tokens"], config.vocab_size, f"datum {index}: model_input")
@@ -63,11 +72,19 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
                 raise UserInputError(
                     f"datum {index}: loss_fn {payload['loss_fn']!r} needs loss_fn_inputs[{wire_key!r}]"
                 )
+            if wire_key in INTEGER_LOSS_INPUTS and any(
+                type(v) is not int or not -(2**63) <= v < 2**63 for v in values
+            ):
+                raise UserInputError(f"datum {index}: loss_fn_inputs[{wire_key!r}] must be int64 integers")
             if len(values) != datum["target_len"]:
                 raise UserInputError(
                     f"datum {index}: loss_fn_inputs[{wire_key!r}] has {len(values)} values "
                     f"for {datum['target_len']} target tokens"
                 )
+        if payload["loss_fn"] == "gspo" and not any(datum["sequence_ratio_mask"]):
+            raise UserInputError(f"datum {index}: loss_fn_inputs['sequence_ratio_mask'] must mark at least one token")
+        if payload["loss_fn"] == "reliquary_gate" and len(set(datum["group_ids"])) != 1:
+            raise UserInputError(f"datum {index}: loss_fn_inputs['group_ids'] must repeat one group id")
         unread = [
             wire_key
             for wire_key, datum_key in LOSS_INPUT_KEYS.items()
@@ -112,8 +129,8 @@ def validate_seq_id(value, name: str, minimum: int = 1) -> int:
 
 
 def validate_checkpoint_segment(segment: str) -> None:
-    """Reject client path segments that could escape the checkpoint root."""
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None:
+    """Reject client path segments that could escape the checkpoint root (':' is in SDK 0.42's model ids)."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", segment) is None:
         raise UserInputError(f"invalid checkpoint path segment {segment!r}")
 
 
@@ -150,7 +167,12 @@ def validate_checkpoint_metadata(meta, shown_path: str) -> None:
         "train_mlp": (bool,),
         "train_unembed": (bool,),
     }
+    if isinstance(meta, dict) and meta.get("is_lora") is False:
+        fields["lora_rank"] = (type(None),)
+        fields["lora_alpha"] = (type(None),)
     if not isinstance(meta, dict) or any(type(meta.get(key)) not in types for key, types in fields.items()):
         raise UserInputError(f"checkpoint {shown_path!r} has invalid or unsupported metadata")
-    if meta["lora_rank"] <= 0 or not math.isfinite(meta["lora_alpha"]):
+    if type(meta.get("is_lora", True)) is not bool:
+        raise UserInputError(f"checkpoint {shown_path!r} has invalid parameterization")
+    if meta.get("is_lora", True) and (meta["lora_rank"] <= 0 or not math.isfinite(meta["lora_alpha"])):
         raise UserInputError(f"checkpoint {shown_path!r} has invalid LoRA metadata")

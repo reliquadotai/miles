@@ -53,7 +53,10 @@ def test_loss_passes_return_independent_detached_outputs(monkeypatch, recompute)
         assert not outputs[0]["logprobs"].requires_grad
 
 
-@pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS))
+# lab losses (gumbel_match, reliquary_gate) need draw inputs; they have their own tests
+@pytest.mark.parametrize(
+    "loss_fn", sorted(set(tinker_losses.TINKER_LOSS_FUNCTIONS) - {"gumbel_match", "reliquary_gate"})
+)
 def test_a_zero_loss_mask_removes_the_datum_from_every_objective(monkeypatch, loss_fn):
     make_parallel_state()
     logprobs = torch.tensor([-0.5, -0.25], requires_grad=True)
@@ -62,6 +65,7 @@ def test_a_zero_loss_mask_removes_the_datum_from_every_objective(monkeypatch, lo
         "loss_fn": loss_fn,
         "loss_weights": [[2.0, 3.0]],
         "advantages": [[1.0, 1.0]],
+        "sequence_ratio_mask": [[1.0, 1.0]],
         "rollout_log_probs": [[-1.5, -1.25]],  # differs from logprobs so the DRO divergence term is nonzero
         "loss_masks": [torch.zeros(2)],
         "total_lengths": [3],
@@ -98,7 +102,8 @@ def test_a_zero_loss_mask_removes_the_datum_from_every_objective(monkeypatch, lo
     ],
     ids=["is", "ppo-default", "ppo-override", "cispo-default", "cispo-override", "dro-default", "dro-override"],
 )
-def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, config, token_losses, gradients):
+@pytest.mark.parametrize("multi_lora", [False, True], ids=["full", "lora"])
+def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, config, token_losses, gradients, multi_lora):
     make_parallel_state()
     monkeypatch.setattr(loss_module, "get_sum_of_sample_mean", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(tinker_losses, "_target_logprobs", lambda _args, _batch, logits: [logits[:3], logits[3:]])
@@ -108,7 +113,7 @@ def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, confi
         loss_type="policy_loss",
         recompute_loss_function=recompute,
         use_dynamic_global_batch_size=True,
-        multi_lora=True,
+        multi_lora=multi_lora,
         backend=Namespace(calculate_per_token_loss=False, global_batch_size=4),
     )
     # Both advantage signs cross each clipping boundary; the last two tokens are masked.
@@ -142,3 +147,57 @@ def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, confi
     torch.testing.assert_close(torch.stack([output["loss"] for output in outputs]), expected_losses)
     torch.testing.assert_close(torch.cat([output["logprobs"] for output in outputs]), logprobs.detach())
     assert all(not output["loss"].requires_grad and not output["logprobs"].requires_grad for output in outputs)
+
+
+def _tinker_gspo_reference(target_logprobs, sampling_logprobs, advantages, sequence_ratio_mask, low, high):
+    """Tinker's published GSPO implementation, verbatim (tinker-docs: losses/gspo)."""
+    in_ratio = sequence_ratio_mask != 0
+    log_ratio = (target_logprobs.detach() - sampling_logprobs)[in_ratio].mean()
+    ratio = torch.exp(log_ratio + target_logprobs - target_logprobs.detach())
+    clipped_ratio = torch.clamp(ratio, low, high)
+    gspo_objective = torch.minimum(ratio * advantages, clipped_ratio * advantages)
+    return -gspo_objective.sum()
+
+
+@pytest.mark.parametrize(
+    "config, low, high",
+    [({}, 1 - 3e-4, 1 + 4e-4), ({"clip_low_threshold": 0.5, "clip_high_threshold": 2.0}, 0.5, 2.0)],
+    ids=["default", "override"],
+)
+def test_gspo_matches_tinkers_reference(monkeypatch, config, low, high):
+    make_parallel_state()
+    monkeypatch.setattr(tinker_losses, "_target_logprobs", lambda _args, _batch, logits: [logits[:4], logits[4:]])
+    logprobs = torch.tensor([-1.0, -0.5, -2.0, -0.7, -0.3, -1.1, -0.9], dtype=torch.float64, requires_grad=True)
+    sampling = torch.tensor([-1.2, -0.4, -2.5, -0.6, -0.2, -1.6, -0.8], dtype=torch.float64)
+    advantages = [[0.0, 1.5, 1.5, 1.5], [-2.0, -2.0, -2.0]]
+    ratio_mask = [[0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0]]
+    batch = {
+        "loss_fn": "gspo",
+        "loss_fn_config": config,
+        "advantages": advantages,
+        "sequence_ratio_mask": ratio_mask,
+        "rollout_log_probs": [sampling[:4], sampling[4:]],
+        "loss_masks": [torch.ones(4), torch.ones(3)],
+        "total_lengths": [5, 4],
+        "response_lengths": [4, 3],
+        "sample_indices": [0, 1],
+    }
+    loss, _ = tinker_losses.TINKER_LOSS_FUNCTIONS["gspo"](Namespace(qkv_format="thd"), batch, logprobs, None)
+    loss.backward()
+
+    reference_logprobs = logprobs.detach().clone().requires_grad_(True)
+    reference = sum(
+        _tinker_gspo_reference(
+            reference_logprobs[span],
+            sampling[span],
+            torch.tensor(adv, dtype=torch.float64),
+            torch.tensor(mask, dtype=torch.float64),
+            low,
+            high,
+        )
+        for span, adv, mask in zip((slice(0, 4), slice(4, 7)), advantages, ratio_mask, strict=True)
+    )
+    reference.backward()
+    torch.testing.assert_close(loss.detach(), reference.detach(), rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(logprobs.grad, reference_logprobs.grad, rtol=1e-12, atol=1e-12)
+    assert logprobs.grad.abs().sum() > 0
