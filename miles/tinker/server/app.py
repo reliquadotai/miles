@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from miles.tinker.core.future import FAILED, PENDING
 from miles.tinker.core.service import TinkerService
-from miles.tinker.core.types import NotFoundError, OwnershipError, UserInputError
+from miles.tinker.core.types import MirrorError, NotFoundError, OwnershipError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
     decode_create_via_load,
@@ -86,6 +86,11 @@ def build_app(service: TinkerService, *, allowed_keys: frozenset[str] | None = N
     @app.exception_handler(NotFoundError)
     async def _not_found(request: Request, error: NotFoundError):
         return JSONResponse(status_code=404, content={"error": str(error)})
+
+    @app.exception_handler(MirrorError)
+    async def _mirror_error(request: Request, error: MirrorError):
+        # the market's bucket did not answer: retryable
+        return JSONResponse(status_code=503, content={"error": str(error)})
 
     @app.get("/api/v1/healthz")
     async def healthz():

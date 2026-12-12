@@ -27,9 +27,11 @@ from miles.tinker.core.sample_registry import SampleRegistry
 from miles.tinker.core.scheduler import BarrierUnit, BatchUnit, RequestScheduler
 from miles.tinker.core.types import (
     VERIFIED_LOSS_FNS,
+    CheckpointMirror,
     Command,
     CommandOp,
     GatewayConfig,
+    MirrorError,
     ModelRecord,
     NotFoundError,
     OwnershipError,
@@ -75,9 +77,11 @@ _EXPIRY_SWEEP_S = 60
 
 
 class TinkerService:
-    def __init__(self, backend, config: GatewayConfig) -> None:
+    def __init__(self, backend, config: GatewayConfig, mirror: CheckpointMirror | None = None) -> None:
         self.backend = backend
         self.config = config
+        # Tinker mode: named saves are acknowledged once in the market's bucket; None keeps them on this disk only
+        self.mirror = mirror
         self.futures = RequestFutureStore()
         self.scheduler = RequestScheduler(config.batch_token_budget)
         self.models: dict[str, ModelRecord] = {}
@@ -532,8 +536,38 @@ class TinkerService:
             # a storage failure loses only this save
             return {"error": f"cannot commit checkpoint {name!r}: {error}", "error_category": "server"}
         self._delete_retired_outside_the_lock(root)
+        if failure := await self._mirror_save(record, tinker_path, root, written.commit_id, payload["ttl_seconds"]):
+            return failure
         await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
         return {"op": "save_state", "path": tinker_path}
+
+    async def _mirror_save(
+        self, record: ModelRecord, tinker_path: str, root: str, commit_id: str, ttl_seconds: int | None
+    ) -> dict | None:
+        """Mirror a named save just committed here; None once the market holds it. On failure the local commit is
+        deleted and the save's failure returned: the SDK never sees an unmirrored save succeed."""
+        if self.mirror is None:
+            return None
+        _, kind, name = parse_tinker_path(tinker_path)
+        created_at = time.time()
+        try:
+            files = await asyncio.to_thread(self.backend.resolve_checkpoint_files, root, name, record.tenant)
+            await self.mirror.upload(
+                record.model_id, kind, name, commit_id, files["path"], files["files"],
+                ttl_seconds=ttl_seconds, created_at=created_at,
+            )
+            return None
+        except Exception as error:
+            # whatever the market or the disk did, only this save fails
+            if not isinstance(error, (MirrorError, OSError)):
+                logger.exception(f"mirroring {tinker_path} failed")
+            reason = str(error)
+        try:
+            async with self._expiry_lock:
+                await self._delete_local_checkpoint(tinker_path, root, name, record.tenant)
+        except (OSError, ValueError, AssertionError):
+            logger.exception(f"could not delete {tinker_path} after its mirror failed")
+        return {"error": f"could not mirror {tinker_path}: {reason}", "error_category": "server"}
 
     async def _set_expiry_after_commit(self, tinker_path: str, commit_id: str, ttl_seconds: int | None) -> None:
         try:
@@ -630,6 +664,11 @@ class TinkerService:
             "op": "save_weights_for_sampler",
             "path": f"tinker://{record.model_id}/sampler_weights/{version}",
         }
+        # an unnamed save is the per-step one, for sampling only: never mirrored
+        if payload.get("sampler_path") is not None and (
+            failure := await self._mirror_save(record, result["path"], root, written.commit_id, payload["ttl_seconds"])
+        ):
+            return failure
         await self._set_expiry_after_commit(result["path"], written.commit_id, payload["ttl_seconds"])
         if payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
@@ -669,6 +708,8 @@ class TinkerService:
             # e.g. a full disk: the trainer is healthy, so only this save fails
             return {"error": f"could not commit external weights {name!r}: {error}", "error_category": "server"}
         tinker_path = f"tinker://{record.model_id}/external_weights/{name}"
+        if failure := await self._mirror_save(record, tinker_path, root, written.commit_id, payload["ttl_seconds"]):
+            return failure
         await self._set_expiry_after_commit(tinker_path, written.commit_id, payload["ttl_seconds"])
         try:
             size = await asyncio.to_thread(self._checkpoint_size, root, name, record.tenant)
@@ -714,6 +755,15 @@ class TinkerService:
             if checkpoint_expires_at <= now:
                 raise NotFoundError(f"checkpoint {tinker_path} has expired")
             expires_at = min(expires_at, checkpoint_expires_at)
+        if self.mirror is not None:
+            _, kind, name = parse_tinker_path(tinker_path)
+            try:
+                urls = await self.mirror.checkpoint_urls(model_id, kind, name, files["commit_id"], files["files"])
+                return {"urls": urls, "expires": datetime.fromtimestamp(expires_at, UTC).isoformat()}
+            except MirrorError as error:
+                # not in the market's index (saved before mirroring): this gateway serves it
+                if error.code != "scope":
+                    raise
         key = (tenant, tinker_path, files["commit_id"])
         # a token keeps the expiry it was issued with; reuse it while it has half the life a new one would get, so a
         # token capped by its checkpoint's expiry is reused too
@@ -760,7 +810,14 @@ class TinkerService:
             await self._delete_checkpoint(tinker_path, root, name, tenant)
 
     async def _delete_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
-        """Requires the trainer and expiry locks; ``tenant`` None skips the ownership check (expiry)."""
+        """Requires the trainer and expiry locks; ``tenant`` None skips the ownership check (expiry). The market's
+        copy goes first: a failed delete there keeps the checkpoint here, retried by the caller."""
+        if self.mirror is not None:
+            model_id, kind, name_ = parse_tinker_path(tinker_path)
+            await self.mirror.delete(model_id, kind, name_)
+        await self._delete_local_checkpoint(tinker_path, root, name, tenant)
+
+    async def _delete_local_checkpoint(self, tinker_path: str, root: str, name: str, tenant: str | None) -> None:
         await asyncio.to_thread(self.backend.delete_adapter, root, name, tenant)
         await asyncio.to_thread(self.expiry.drop, tinker_path)
         self._delete_retired_outside_the_lock(root)
@@ -795,7 +852,7 @@ class TinkerService:
                         await asyncio.to_thread(self.expiry.drop, tinker_path)
                     else:
                         await self._delete_checkpoint(tinker_path, root, name, None)
-                except (OSError, ValueError, AssertionError):
+                except (OSError, ValueError, AssertionError, MirrorError):
                     # one undeletable checkpoint must not stop the sweep; its entry stays for the next one
                     logger.exception(f"could not delete expired checkpoint {tinker_path}; retrying next sweep")
 

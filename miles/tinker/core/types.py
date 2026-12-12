@@ -6,6 +6,7 @@ Its target_len counts every label position, including prompt positions; loss inp
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Protocol
 
 
 class CommandOp(str, Enum):
@@ -71,6 +72,27 @@ class NotFoundError(Exception):
 
 class OwnershipError(Exception):
     """model/checkpoint does not belong to the caller's tenant."""
+
+
+class MirrorError(Exception):
+    """The market's bucket did not take a mirror call; ``code`` is the market's refusal (scope, size, closed, ...)."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class CheckpointMirror(Protocol):
+    """Where named saves are mirrored (the market's bucket); raises MirrorError."""
+
+    async def upload(self, model_id: str, kind: str, name: str, commit_id: str, root_dir: str, files: list[str], *,
+                     ttl_seconds: int | None, created_at: float) -> dict: ...
+
+    # presigned GET URLs by local file name
+    async def checkpoint_urls(self, model_id: str, kind: str, name: str, commit_id: str,
+                              files: list[str]) -> dict[str, str]: ...
+
+    async def delete(self, model_id: str, kind: str, name: str) -> None: ...
 
 
 @dataclass
