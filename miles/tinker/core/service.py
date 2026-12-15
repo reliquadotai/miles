@@ -10,6 +10,7 @@ import os
 import secrets
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import NamedTuple
 
@@ -89,11 +90,21 @@ class FinalSaveError(Exception):
 
 
 class TinkerService:
-    def __init__(self, backend, config: GatewayConfig, mirror: CheckpointMirror | None = None) -> None:
+    def __init__(
+        self,
+        backend,
+        config: GatewayConfig,
+        mirror: CheckpointMirror | None = None,
+        restore: Callable[[str, str], Awaitable[bool]] | None = None,
+    ) -> None:
         self.backend = backend
         self.config = config
         # Tinker mode: named saves are acknowledged once in the market's bucket; None keeps them on this disk only
         self.mirror = mirror
+        # Tinker mode: (tenant, tinker_path) fetches a weights state missing from this disk from that bucket
+        self._restore = restore
+        # one restore per path at a time; an entry lives while a call for its path is in flight
+        self._restore_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self.futures = RequestFutureStore()
         self.scheduler = RequestScheduler(config.batch_token_budget)
         self.models: dict[str, ModelRecord] = {}
@@ -818,6 +829,7 @@ class TinkerService:
                     f"checkpoint {payload['path']!r} has {key}={source[key]!r}; this model has {expected!r}"
                 )
         fields = build_parametrization_fields(record, self.config) | {"lora_alpha": source["lora_alpha"]}
+        logger.info(f"load_state {payload['path']} load_optimizer={payload['optimizer']}")
         failure = await self.backend.load_slot(
             record.slot,
             record.lora_rank,
@@ -1063,6 +1075,29 @@ class TinkerService:
                 except (OSError, ValueError, AssertionError, MirrorError):
                     # one undeletable checkpoint must not stop the sweep; its entry stays for the next one
                     logger.exception(f"could not delete expired checkpoint {tinker_path}; retrying next sweep")
+
+    async def ensure_local_checkpoint(self, tenant: str, tinker_path: str) -> None:
+        """Before a load or a ``weights_info``: a weights state this disk lacks is fetched from the market's bucket
+        (a pod replacing a lost one starts empty). Without a restore, or when the state is here, nothing happens."""
+        if self._restore is None:
+            return
+        model_id, kind, name = parse_tinker_path(tinker_path)
+        if kind != "weights":
+            return
+        root = os.path.dirname(resolve_checkpoint_dir(self.config.checkpoint_root, model_id, kind, name))
+        lock, users = self._restore_locks.get(tinker_path, (asyncio.Lock(), 0))
+        self._restore_locks[tinker_path] = (lock, users + 1)
+        try:
+            async with lock:
+                if await asyncio.to_thread(self.backend.resolve_adapter, root, name, tenant, model_id) is not None:
+                    return
+                await self._restore(tenant, tinker_path)
+        finally:
+            lock, users = self._restore_locks[tinker_path]
+            if users == 1:
+                del self._restore_locks[tinker_path]
+            else:
+                self._restore_locks[tinker_path] = (lock, users - 1)
 
     def weights_info(self, tenant: str, tinker_path: str) -> dict:
         """What the SDK needs to rebuild a training client from a checkpoint."""

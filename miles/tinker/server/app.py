@@ -233,18 +233,25 @@ def build_app(
     @app.post("/api/v1/load_weights")
     async def load_weights(request: Request):
         payload = await request.json()
+        tenant = _tenant(request)
         if isinstance(payload, dict) and "model_id" in payload:
             # SDK 0.36.0: a load into a model create_model made
             op, decoded = decode_command("load_state", payload)
-            request_id = service.submit(_tenant(request), op, decoded)
+            await service.ensure_local_checkpoint(decoded["weights_access_token"] or tenant, decoded["path"])
+            request_id = service.submit(tenant, op, decoded)
             return {"request_id": request_id, "model_id": decoded["model_id"]}
-        request_id, model_id = service.create_model_via_load(_tenant(request), decode_create_via_load(payload))
+        # a state saved by a lost pod is fetched from the market's bucket first
+        decoded = decode_create_via_load(payload)
+        await service.ensure_local_checkpoint(decoded["weights_access_token"] or tenant, decoded["path"])
+        request_id, model_id = service.create_model_via_load(tenant, decoded)
         return {"request_id": request_id, "model_id": model_id}
 
     @app.post("/api/v1/weights_info")
     async def weights_info(request: Request):
         payload = await request.json()
-        return service.weights_info(_tenant(request), payload["tinker_path"])
+        tenant = _tenant(request)
+        await service.ensure_local_checkpoint(tenant, payload["tinker_path"])
+        return service.weights_info(tenant, payload["tinker_path"])
 
     # checkpoint_id is "<kind>/<name>"
     @app.get("/api/v1/training_runs/{model_id}/checkpoints/{checkpoint_id:path}/external_weights_urls")

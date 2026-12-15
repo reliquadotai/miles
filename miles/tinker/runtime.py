@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from typing import TextIO
@@ -20,6 +21,8 @@ from miles.backends.training_utils.checkpoint.adapter.commit import (
     lock_checkpoint_root,
     resolve_adapter_dir,
     restore_retired_adapter_dir,
+    tenant_digest,
+    write_adapter_dir,
 )
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
     PARAMETRIZATION_FILENAME,
@@ -170,6 +173,17 @@ def delete_adapter(root: str, name: str, tenant: str | None) -> None:
         delete_adapter_dir(Path(root), name, tenant=tenant)
     except AdapterOwnershipError as error:
         raise OwnershipError(f"checkpoint {name!r} does not belong to this tenant") from error
+
+
+def install_restored_checkpoint(root: str, name: str, tenant: str, commit_id: str, files_dir: str) -> None:
+    """Commit a checkpoint fetched from the market's bucket under its own commit id, owned by ``tenant``; the
+    files under ``files_dir`` are moved in."""
+    with write_adapter_dir(Path(root), name, tenant_digest=tenant_digest(tenant), commit_id=commit_id) as written:
+        for relative in list_checkpoint_files(files_dir):
+            target = written.path / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(Path(files_dir) / relative, target)
+    commit_adapter_dir(Path(root), name, written, overwrite=False)
 
 
 # a fused HF module's adapter is recorded under its components' leaves
@@ -354,6 +368,7 @@ class MilesBackend:
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)
+    install_restored_checkpoint = staticmethod(install_restored_checkpoint)
 
     # -------- sampling --------
 
@@ -464,3 +479,4 @@ def _to_sequence(response: dict) -> dict:
         "logprobs": [entry[0] for entry in output_token_logprobs],
         "stop_reason": "length" if finish == "length" else "stop",
     }
+

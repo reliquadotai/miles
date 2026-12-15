@@ -72,6 +72,13 @@ class CheckpointMirror:
     async def read_urls(self, keys: list[str]) -> dict[str, str]:
         return (await self._call("reads", {"keys": keys}, "the download"))["urls"]
 
+    async def read_checkpoint(self, model_id: str, kind: str, name: str) -> tuple[dict, dict[str, str]]:
+        """An indexed checkpoint's entry and a GET url per bucket file name; MirrorError code ``missing`` when the
+        market does not index it."""
+        model, kind, name = self._ids(model_id, kind, name)
+        reply = await self._call("reads", {"model_id": model, "kind": kind, "name": name}, "the restore")
+        return reply["entry"], reply["urls"]
+
     async def checkpoint_urls(self, model_id: str, kind: str, name: str, commit_id: str, files: list[str]) -> dict[str, str]:
         ids = self._ids(model_id, kind, name)
         keys = {f: self._key(ids, commit_id, f) for f in files}

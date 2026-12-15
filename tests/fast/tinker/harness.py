@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 
+import httpx
 import torch
 
 from miles.backends.training_utils.checkpoint.adapter.adapter_exports import (
@@ -13,6 +15,8 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_exports import (
 )
 from miles.backends.training_utils.checkpoint.adapter.commit import write_adapter_dir
 from miles.backends.training_utils.checkpoint.adapter.parametrization import (
+    PARAMETRIZATION_FILENAME,
+    PARAMETRIZATION_FORMAT_VERSION,
     AdapterParametrization,
     write_parametrization,
 )
@@ -25,6 +29,7 @@ from miles.tinker.runtime import (
     commit_adapter,
     delete_adapter,
     delete_retired_adapters,
+    install_restored_checkpoint,
     resolve_adapter,
     resolve_checkpoint_files,
     restore_retired_adapter,
@@ -158,6 +163,8 @@ class FakeBackend:
     resolve_adapter = staticmethod(resolve_adapter)
     resolve_checkpoint_files = staticmethod(resolve_checkpoint_files)
     delete_adapter = staticmethod(delete_adapter)
+    # the files restored from the market are moved into a committed dir as on a real gateway
+    install_restored_checkpoint = staticmethod(install_restored_checkpoint)
 
     async def export_external(
         self, slot, root, name, tenant_digest, parametrization_fields, age_encryption_recipients
@@ -214,6 +221,77 @@ class FakeBackend:
                 for _ in range(payload["num_samples"])
             ]
         }
+
+
+MARKET_URL = "http://market/rl/task-1/trainer"
+
+
+def weights_checkpoint_files(config: GatewayConfig, rank: int = 32) -> dict[str, bytes]:
+    """A weights save as the market's bucket holds it: bucket file names (``/`` as ``--``), no tenant.json."""
+    targets = ("model.layers.0.self_attn.q_proj", "model.layers.0.mlp.gate_proj")
+    parametrization = AdapterParametrization(
+        base_model=config.base_model, lora_rank=rank, lora_alpha=float(2 * rank), lora_type=config.lora_type,
+        target_modules=targets, experts_shared_outer_loras=config.experts_shared_outer_loras,
+        base_model_fingerprint=config.base_model_fingerprint,
+    )
+    fields = {"format_version": PARAMETRIZATION_FORMAT_VERSION, **asdict(parametrization)}
+    return {
+        PARAMETRIZATION_FILENAME: json.dumps(fields).encode(),
+        "adapter_model.safetensors": b"w" * 3000,
+        "adapter_state--.metadata": b"meta",
+    }
+
+
+class CheckpointMarket:
+    """The market's ``checkpoints/reads`` by name over its index, and the bucket behind its presigned GETs."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str, str], dict] = {}
+        self.objects: dict[str, bytes] = {}
+        self.calls: list[tuple[str, dict]] = []
+
+    def put(self, model_id: str, kind: str, name: str, commit_id: str, files: dict[str, bytes]) -> dict:
+        """Index a checkpoint under the market's ids (``:`` as ``..``)."""
+        ids = tuple(part.replace(":", "..") for part in (model_id, kind, name))
+        entry = {
+            "model_id": ids[0], "kind": ids[1], "name": ids[2], "commit_id": commit_id,
+            "created_at": 1.0, "ttl_seconds": None,
+            "files": [{"name": f, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                      for f, data in sorted(files.items())],
+        }
+        self.entries[ids] = entry
+        for f, data in files.items():
+            self.objects["/".join((*ids, commit_id, f))] = data
+        return entry
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "bucket":
+            assert request.method == "GET" and "authorization" not in request.headers
+            data = self.objects.get(request.url.path.lstrip("/"))
+            return httpx.Response(200, content=data) if data is not None else httpx.Response(404)
+        route = request.url.path.removeprefix("/rl/task-1/trainer/tinker/checkpoints/")
+        body = json.loads(request.content)
+        self.calls.append((route, body))
+        assert route == "reads" and "name" in body, f"unexpected market call {route} {body}"
+        entry = self.entries.get((body["model_id"], body["kind"], body["name"]))
+        if entry is None:
+            return httpx.Response(409, json={"error": "missing"})
+        prefix = "/".join((entry["model_id"], entry["kind"], entry["name"], entry["commit_id"]))
+        return httpx.Response(200, json={"entry": entry, "urls": {f["name"]: f"https://bucket/{prefix}/{f['name']}?sig=get" for f in entry["files"]}})
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self))
+
+
+def make_restoring_service(checkpoint_root, market: CheckpointMarket, **config_overrides) -> TinkerService:
+    """A gateway whose loads fetch a state missing from its disk from the market first."""
+    from miles.tinker.mirror import CheckpointMirror
+    from miles.tinker.restore import CheckpointRestorer
+
+    backend, config = FakeBackend(), make_config(checkpoint_root, **config_overrides)
+    mirror = CheckpointMirror(MARKET_URL, "tok", task_id="task-1", http=market.client())
+    restorer = CheckpointRestorer(mirror, backend, config.checkpoint_root, http=market.client())
+    return TinkerService(backend, config, mirror=mirror, restore=restorer.restore)
 
 
 def make_config(checkpoint_root, **overrides) -> GatewayConfig:
