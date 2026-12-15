@@ -234,6 +234,18 @@ async def test_sdk_042_creates_a_model_by_loading_a_checkpoint(client):
     assert (await _poll(client, saved["request_id"]))["path"] == f"tinker://{loaded['model_id']}/weights/next"
 
 
+async def test_create_via_load_accepts_the_cookbook_user_metadata(client):
+    """tinker_cookbook resumes with the ServiceClient's recipe metadata on the load; create_model ignores it too."""
+    path = await _saved_checkpoint(client, rank=8)
+    session_id = (await client.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
+    body = {"session_id": session_id, "model_seq_id": 0, "path": path, "optimizer": True, "type": "load_weights",
+            "user_metadata": {"recipe": "reliquary-lora-rl"}}
+    loaded = await client.post("/api/v1/load_weights", json=body, headers=_headers())
+    assert loaded.status_code == 200, loaded.text
+    result = await _poll(client, loaded.json()["request_id"])
+    assert result["model_id"] == f"{session_id}:train:0"
+
+
 async def test_a_create_via_load_of_a_foreign_or_sampler_checkpoint_is_refused(client):
     path = await _saved_checkpoint(client)
     session_b = (await client.post("/api/v1/create_session", json={}, headers=_headers("tenant-b"))).json()
