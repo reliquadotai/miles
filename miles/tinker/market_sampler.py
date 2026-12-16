@@ -19,12 +19,14 @@ import asyncio
 import hashlib
 import hmac
 import io
+import itertools
 import logging
 import os
 import tarfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -36,6 +38,11 @@ logger = logging.getLogger(__name__)
 RESULT_POLL_S = 20.0
 SAMPLE_TIMEOUT_S = 900.0
 VERDICT_FLUSH_S = 10.0
+RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
+
+
+class _Unreachable(Exception):
+    pass
 
 
 def pack_adapter(path: str) -> bytes:
@@ -65,7 +72,8 @@ class MarketBackend:
     def __init__(self, backend, *, market_url: str, token: str, secret: bytes, public_url: str,
                  http: httpx.AsyncClient | None = None, sample_timeout_s: float = SAMPLE_TIMEOUT_S,
                  draw_keys: Callable[[str, int, int], list[int]] = _draw_keys,
-                 now: Callable[[], float] = time.monotonic) -> None:
+                 now: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
         self._backend = backend
         self.market_url = market_url.rstrip("/")
         self.public_url = public_url.rstrip("/")
@@ -79,6 +87,7 @@ class MarketBackend:
         self.sample_timeout_s = sample_timeout_s
         self._draw_keys = draw_keys
         self._now = now
+        self._sleep = sleep
         self.adapters: dict[str, bytes] = {}          # sha256 -> tar, served to miners
         self._packed: dict[str, str] = {}             # adapter path -> sha256
 
@@ -113,25 +122,31 @@ class MarketBackend:
                "num_samples": int(payload.get("num_samples", 1)), "max_tokens": int(params["max_tokens"]),
                "temperature": temperature, "stop": list(stop or []), "adapter": self._adapter(lora_path),
                "nonce": nonce}
+        deadline = self._now() + self.sample_timeout_s
+        jobs = f"{self.market_url}/tinker/jobs"
         try:
-            reply = await self._http.post(f"{self.market_url}/tinker/jobs", json=job, headers=self._headers)
+            # A retried POST is a no-op on the market (same job id): safe to resend after a lost reply.
+            reply = await self._call("POST", jobs, deadline, json=job)
             if reply.status_code != 200:
                 return {"error": f"market refused the job: {reply.text}"}
-            deadline = self._now() + self.sample_timeout_s
             while True:
                 if self._now() > deadline:
-                    await self._http.delete(f"{self.market_url}/tinker/jobs/{job_id}", headers=self._headers)
+                    with suppress(httpx.HTTPError):
+                        await self._http.delete(f"{jobs}/{job_id}", headers=self._headers)
                     return {"error": "no miner answered in time"}
-                reply = await self._http.get(f"{self.market_url}/tinker/jobs/{job_id}/result",
-                                             params={"wait_s": RESULT_POLL_S}, headers=self._headers)
-                result = reply.json()
+                reply = await self._call("GET", f"{jobs}/{job_id}/result", deadline,
+                                         params={"wait_s": RESULT_POLL_S})
+                try:
+                    result = reply.json()
+                except ValueError:
+                    return {"error": f"market: HTTP {reply.status_code} {reply.text[:200]}"}
                 if result.get("state") == "done":
                     break
                 if result.get("state") == "failed":
                     return {"error": f"sample job failed: {result.get('error')}"}
                 if reply.status_code != 200:
                     return {"error": f"market: {result}"}
-        except httpx.HTTPError as error:
+        except _Unreachable as error:
             return {"error": f"market unreachable: {error}"}
         sequences = []
         for index, seq in enumerate(result["sequences"]):
@@ -141,6 +156,22 @@ class MarketBackend:
                               "draw_keys": self._draw_keys(nonce, index, len(tokens)),
                               "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}})
         return {"sequences": sequences}
+
+    async def _call(self, method: str, url: str, deadline: float, **kw) -> httpx.Response:
+        """One market call, retried on network errors and proxy 5xx (the market itself never answers 5xx)."""
+        for attempt in itertools.count():
+            try:
+                reply = await self._http.request(method, url, headers=self._headers, **kw)
+                if reply.status_code < 500:
+                    return reply
+                problem = f"HTTP {reply.status_code}"
+            except httpx.TransportError as error:
+                problem = f"{type(error).__name__} {error}".strip()
+            if self._now() >= deadline:
+                raise _Unreachable(problem)
+            logger.warning("market %s %s: %s; retrying", method, url, problem)
+            await self._sleep(RETRY_BACKOFF_S[min(attempt, len(RETRY_BACKOFF_S) - 1)])
+        raise AssertionError("unreachable")
 
     async def forward_verdicts(self, take: Callable[[], list[dict]],
                                sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
