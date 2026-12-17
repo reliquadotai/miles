@@ -124,6 +124,10 @@ def prepare_rollout_data(
             )
             for mm_dict in rollout_data["multimodal_train_inputs"]
         ]
+    if "mrope_position_ids" in rollout_data and not args.multimodal_token_space_processing:
+        # Tinker vision: positions computed on the gateway
+        device = current_platform.current_device()
+        rollout_data["mrope_position_ids"] = [p.to(device=device) for p in rollout_data["mrope_position_ids"]]
 
     if args.qkv_format == "bshd":
         # TODO: micro-batch wise dynamic, possibly move to @data.py:get_data_iterator

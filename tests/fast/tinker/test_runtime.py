@@ -1,10 +1,14 @@
 """Runtime translation preserves datum order, sampling parameters, and token logprobs."""
 
+from types import SimpleNamespace
+
 import httpx
+import numpy as np
 import pytest
 import torch
 
 from miles.backends.training_utils.checkpoint.adapter.commit import tenant_digest as library_digest
+from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC, split_train_data_by_dp_raw
 from miles.tinker.core.types import UserInputError
 from miles.tinker.core.utils import tenant_digest as gateway_digest
 from miles.tinker.runtime import (
@@ -276,3 +280,87 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+def _vision_datum(tokens: list[int], spans, grids, rows: int) -> dict:
+    vision = {"pixel_values": np.ones((rows, 8), np.float32), "image_grid_thw": grids, "image_spans": spans}
+    return _datum(tokens) | {"vision": vision}
+
+
+class TestVisionTrainData:
+    def test_vision_datums_build_multimodal_inputs_and_positions(self):
+        d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16)
+        data = _build_train_data([(0, d), (0, _datum([5, 6, 7]))], vision=True, merge_size=2)
+        mm = data["multimodal_train_inputs"]
+        assert mm[1] is None
+        assert mm[0]["mm_image_positions"].tolist() == [1, 2, 3, 4]
+        assert mm[0]["image_grid_thw"].tolist() == [[1, 4, 4]] and mm[0]["image_grid_thw"].dtype == torch.long
+        assert mm[0]["pixel_values"].shape == (16, 8) and mm[0]["pixel_values"].dtype == torch.float32
+        positions = data["mrope_position_ids"]
+        assert [tuple(p.shape) for p in positions] == [(6, 3), (3, 3)]
+        assert positions[0][1:5].tolist() == [[1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2]]
+        assert positions[1].tolist() == [[0, 0, 0], [1, 1, 1], [2, 2, 2]]
+        assert data["loss_masks"] == [[1] * 5, [1] * 2]
+        assert data["tokens"][0] == [1, 99, 99, 99, 99, 4]
+
+    def test_two_images_in_one_datum_keep_their_order(self):
+        d = _vision_datum([1, 9, 9, 9, 9, 2, 9, 3], [(1, 4), (6, 1)], [[1, 4, 4], [1, 2, 2]], rows=20)
+        mm = _build_train_data([(0, d)], vision=True, merge_size=2)["multimodal_train_inputs"]
+        assert mm[0]["mm_image_positions"].tolist() == [1, 2, 3, 4, 6]
+        assert mm[0]["image_grid_thw"].tolist() == [[1, 4, 4], [1, 2, 2]]
+
+    def test_a_text_batch_on_a_vision_gateway_gets_positions_only(self):
+        data = _build_train_data([(0, _datum([5, 6, 7]))], vision=True, merge_size=2)
+        assert "multimodal_train_inputs" not in data
+        assert data["mrope_position_ids"][0].tolist() == [[0, 0, 0], [1, 1, 1], [2, 2, 2]]
+
+    def test_a_text_gateway_never_builds_vision_inputs(self):
+        data = _build_train_data([(0, _datum([5, 6, 7]))])
+        assert "multimodal_train_inputs" not in data and "mrope_position_ids" not in data
+        d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16)
+        with pytest.raises(UserInputError, match="image"):
+            _build_train_data([(0, d)])
+
+    def test_the_dp_filler_of_a_vision_datum_keeps_its_inputs(self):
+        d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16)
+        data = _build_train_data(_pad_to_dp_multiple([(0, d)], 2), vision=True, merge_size=2)
+        assert len(data["multimodal_train_inputs"]) == len(data["mrope_position_ids"]) == len(data["tokens"]) == 2
+        assert data["multimodal_train_inputs"][1]["mm_image_positions"].tolist() == [1, 2, 3, 4]
+        assert data["loss_masks"][1] == [0] * 5
+
+    def test_the_value_spec_names_the_vision_keys(self):
+        assert {"multimodal_train_inputs", "mrope_position_ids"} <= set(ROLLOUT_DATA_VALUE_SPEC)
+
+    def test_the_dp_split_keeps_each_samples_positions(self):
+        d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16)
+        data = _build_train_data([(0, d), (0, _datum([5, 6, 7]))], vision=True, merge_size=2)
+        args = SimpleNamespace(balance_data=False, multi_lora_n_adapters=0)
+        shards = split_train_data_by_dp_raw(args, data, dp_size=2)
+        assert [tuple(s["mrope_position_ids"][0].shape) for s in shards] == [(6, 3), (3, 3)]
+        assert shards[1]["multimodal_train_inputs"] == [None]
+
+    async def test_a_vision_backend_sends_vision_inputs_to_the_trainer(self):
+        backend = MilesBackend(trainer=None, router_url=None, lora_layout=None, vision=True, merge_size=2)
+        seen = {}
+
+        async def fake_call_trainer(method, batch_id, train_data):
+            seen.update(train_data)
+            return [{"per_datum": [{"sample_index": 0, "loss": 1.0, "logprobs": torch.tensor([-0.1] * 5)}]}]
+
+        backend._call_trainer = fake_call_trainer
+        d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16) | {"weights": [1.0] * 5}
+        await backend.forward_backward(1, [(0, d)], "cross_entropy", {})
+        assert "multimodal_train_inputs" in seen and "mrope_position_ids" in seen
+
+
+def test_the_trainer_moves_gateway_positions_to_its_device(monkeypatch):
+    from miles.backends.training_utils.data import rollout as rollout_module
+
+    monkeypatch.setattr(rollout_module, "get_parallel_state", lambda: SimpleNamespace())
+    monkeypatch.setattr(rollout_module.current_platform, "current_device", lambda: torch.device("meta"))
+    d = _vision_datum([1, 99, 99, 99, 99, 4], [(1, 4)], [[1, 4, 4]], rows=16)
+    data = _build_train_data([(0, d), (0, _datum([5, 6, 7]))], vision=True, merge_size=2)
+    args = SimpleNamespace(enable_witness=False, multimodal_token_space_processing=False, qkv_format="thd")
+    prepared = rollout_module.prepare_rollout_data(args, data, sample_device=torch.device("cpu"))
+    assert [p.device.type for p in prepared["mrope_position_ids"]] == ["meta", "meta"]
+    assert prepared["multimodal_train_inputs"][0]["pixel_values"].device.type == "meta"

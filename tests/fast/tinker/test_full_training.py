@@ -397,3 +397,18 @@ async def test_cancelled_waiter_does_not_switch_the_fleet():
         with pytest.raises(asyncio.CancelledError):
             await waiting
     assert all(not engine.loads for engine in controller.engines)
+
+
+async def test_a_vision_full_training_gateway_sends_vision_inputs():
+    backend = FullTrainingBackend(
+        None, None, inference_controller=None, base_checkpoint="/base", vision=True, merge_size=2
+    )
+    seen = {}
+
+    async def fake_call_trainer(method, batch_id, train_data):
+        seen.update(train_data)
+        return [{"per_datum": [{"sample_index": 0, "loss": 1.0, "logprobs": torch.tensor([-0.1, -0.1])}]}]
+
+    backend._call_trainer = fake_call_trainer
+    await backend.forward_backward(1, [(0, datum(2))], "cross_entropy", {})
+    assert seen["mrope_position_ids"][0].shape == (3, 3)
