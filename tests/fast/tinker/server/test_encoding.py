@@ -1,5 +1,7 @@
 """JSON decoding validates datum inputs and renders SDK result shapes."""
 
+import base64
+
 import pyrage
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -7,6 +9,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from miles.tinker.core.types import UserInputError
 from miles.tinker.server.encoding import (
+    IMAGE_PLACEHOLDER,
     assert_installed_sdk_version,
     build_datum,
     decode_command,
@@ -213,3 +216,64 @@ def test_bad_age_recipients_are_refused_at_decode(recipients, error):
     accepted = [_RECIPIENT] * 9 + [_SSH_RECIPIENT]
     _, decoded = decode_command("save_weights_external", payload | {"age_encryption_recipients": accepted})
     assert "validation_error" not in decoded and decoded["age_encryption_recipients"] == accepted
+
+
+def _text(tokens: list[int]) -> dict:
+    return {"type": "encoded_text", "tokens": tokens}
+
+
+def _image(data: bytes, fmt: str, expected_tokens: int | None) -> dict:
+    chunk = {"type": "image", "data": base64.b64encode(data).decode(), "format": fmt}
+    return chunk if expected_tokens is None else chunk | {"expected_tokens": expected_tokens}
+
+
+def _fb_body(chunks: list[dict], targets: list[int]) -> dict:
+    return {
+        "model_id": "model",
+        "seq_id": 1,
+        "forward_backward_input": {
+            "data": [{"model_input": {"chunks": chunks}, "loss_fn_inputs": {"target_tokens": targets}}],
+            "loss_fn": "cross_entropy",
+        },
+    }
+
+
+class TestImageChunks:
+    def test_an_image_chunk_becomes_a_placeholder_run_and_an_image_part(self):
+        body = _fb_body([_text([1, 2]), _image(b"PNG", "png", 3), _text([4])], 6 * [7])
+        _, payload = decode_command("forward_backward", body)
+        datum = payload["datums"][0]
+        assert datum["tokens"] == [1, 2, IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER, 4, 7]
+        assert datum["images"] == [{"offset": 2, "length": 3, "data": b"PNG", "format": "png"}]
+        assert datum["target_len"] == 6
+
+    def test_a_text_datum_carries_no_images_key(self):
+        _, payload = decode_command("forward_backward", _fb_body([_text([1, 2])], [2, 3]))
+        assert "images" not in payload["datums"][0]
+
+    @pytest.mark.parametrize(
+        "chunk, error",
+        [
+            (_image(b"x", "png", None), "expected_tokens"),
+            (_image(b"x", "png", 0), "expected_tokens"),
+            (_image(b"x", "webp", 2), "format"),
+            ({"type": "image", "data": "not base64!", "format": "png", "expected_tokens": 2}, "base64"),
+            (
+                {"type": "image_asset_pointer", "location": "s3://a", "format": "png", "expected_tokens": 2},
+                "image_asset_pointer",
+            ),
+            ({"type": "audio"}, "audio"),
+        ],
+    )
+    def test_bad_image_chunks_are_refused(self, chunk, error):
+        _, payload = decode_command("forward_backward", _fb_body([_text([1]), chunk], 3 * [7]))
+        assert error in payload["validation_error"]
+        assert "datums" not in payload
+
+    def test_a_sample_prompt_with_an_image_is_still_refused(self):
+        sample = {
+            "prompt": {"chunks": [_text([1]), _image(b"PNG", "png", 2)]},
+            "sampling_params": {"max_tokens": 1},
+        }
+        with pytest.raises(UserInputError, match="image"):
+            decode_sample_request(sample)
