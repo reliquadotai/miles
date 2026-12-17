@@ -161,8 +161,7 @@ def decode_create_via_load(payload: dict) -> dict:
     request = validate_against_sdk(tinker_types.LoadWeightsRequest, payload)
     if request.optimizer_config is not None:
         validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
-    if request.user_metadata is not None:
-        raise UserInputError("user_metadata is not supported by this gateway")
+    # user_metadata is descriptive (tinker_cookbook sends its recipe on resume): ignored, as on create_model
     return {
         "session_id": request.session_id,
         "model_seq_id": request.model_seq_id,
