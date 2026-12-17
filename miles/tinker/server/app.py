@@ -29,6 +29,7 @@ from miles.tinker.server.proto_codec import (
     decode_forward_backward_request,
     maybe_decompress,
 )
+from miles.tinker.server.vision import VisionPreprocessor
 
 RETRIEVE_LONG_POLL_S = 30.0
 
@@ -101,10 +102,33 @@ def _from_this_host(request: Request) -> bool:
         return False
 
 
+NO_VISION = "this gateway trains no images (start it with --tinker-vision)"
+
+
+async def _attach_images(payload: dict, vision: VisionPreprocessor | None) -> dict:
+    """Image datums get their vision inputs; a refusal keeps the queue envelope, like any content error."""
+    if "validation_error" in payload or not any("images" in datum for datum in payload["datums"]):
+        return payload
+    envelope = {"model_id": payload["model_id"], "seq_id": payload["seq_id"]}
+    if vision is None:
+        return envelope | {"validation_error": NO_VISION}
+    try:
+        # the image processor is CPU-bound
+        await asyncio.to_thread(vision.attach, payload)
+    except UserInputError as error:
+        return envelope | {"validation_error": str(error)}
+    return payload
+
+
 def build_app(
-    service: TinkerService, *, allowed_keys: frozenset[str] | None = None, internal_token: str | None = None
+    service: TinkerService,
+    *,
+    allowed_keys: frozenset[str] | None = None,
+    internal_token: str | None = None,
+    vision: VisionPreprocessor | None = None,
 ) -> FastAPI:
-    """``internal_token`` None: no wrapper token, the internal routes answer 403."""
+    """``internal_token`` None: no wrapper token, the internal routes answer 403.
+    ``vision`` None: image datums are refused."""
     app = FastAPI()
     app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
     app.state.internal_token = internal_token
@@ -215,6 +239,7 @@ def build_app(
             op, payload = decode_forward_backward_request(body)
         else:
             op, payload = decode_command("forward_backward", await request.json())
+        payload = await _attach_images(payload, vision)
         request_id = service.submit(_tenant(request), op, payload)
         return {"request_id": request_id, "model_id": payload["model_id"]}
 
