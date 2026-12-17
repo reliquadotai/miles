@@ -7,7 +7,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
-from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_setup
+from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_args, check_multimodal_setup
 from miles_plugins.models.qwen3_5.vision import Qwen3_5VisionConfig, Qwen3_5VisionTower, _PatchEmbed, _rot_pos_ids
 
 _VISION_CONFIG = dict(
@@ -97,3 +97,29 @@ def test_tensor_parallel_engines_without_the_dp_encoder_are_warned_about(caplog)
         check_multimodal_setup(_rope_config(), _engines(num_gpus_per_engine=2, mm_enable_dp_encoder=True))
         check_multimodal_setup(_rope_config(), _engines(num_gpus_per_engine=1, mm_enable_dp_encoder=None))
     assert "dp-encoder" not in caplog.text
+
+
+def _provider_args(**overrides):
+    values = dict(
+        multimodal_token_space_processing=False,
+        tinker_vision=False,
+        qkv_format="thd",
+        allgather_cp=False,
+        megatron_to_hf_mode="raw",
+    )
+    return SimpleNamespace(**(values | overrides))
+
+
+def test_the_mm_provider_accepts_tinker_vision_without_token_space():
+    check_multimodal_args(_provider_args(tinker_vision=True))
+    with pytest.raises(ValueError, match="--qkv-format thd"):
+        check_multimodal_args(_provider_args(tinker_vision=True, qkv_format="bshd"))
+
+
+def test_the_mm_provider_still_refuses_neither_flag():
+    with pytest.raises(ValueError, match="--tinker-vision"):
+        check_multimodal_args(_provider_args())
+
+
+def test_token_space_processing_alone_still_passes():
+    check_multimodal_args(_provider_args(multimodal_token_space_processing=True))

@@ -61,3 +61,21 @@ def validate_tinker_args(args):
     for flag, value in (("--save", args.save), ("--save-hf", args.save_hf)):
         assert value is None, f"Tinker does not support {flag}; checkpoints are saved through the Tinker API"
     assert args.tinker_checkpoint_root, "Tinker requires --tinker-checkpoint-root"
+    if getattr(args, "tinker_vision", False):
+        _validate_vision_args(args)
+
+
+MM_PROVIDER_NAME = "qwen3_5_mm_model_provider"
+
+
+def _validate_vision_args(args):
+    """Images train on the Qwen3.5 mm provider, with tower inputs and positions built by the gateway."""
+    assert args.megatron_to_hf_mode == "raw", "--tinker-vision needs --megatron-to-hf-mode raw"
+    provider = getattr(args.custom_model_provider_path, "path", args.custom_model_provider_path)
+    assert provider is not None and provider.endswith(
+        MM_PROVIDER_NAME
+    ), f"--tinker-vision needs --custom-model-provider-path ...{MM_PROVIDER_NAME}, got {provider}"
+    assert args.qkv_format == "thd", "--tinker-vision packs mRoPE positions per sample: use --qkv-format thd"
+    assert (
+        not args.multimodal_token_space_processing
+    ), "--tinker-vision builds the image inputs itself: drop --multimodal-token-space-processing"
