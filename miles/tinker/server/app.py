@@ -115,7 +115,8 @@ async def _attach_images(payload: dict, vision: VisionPreprocessor | None) -> di
     try:
         # the image processor is CPU-bound
         await asyncio.to_thread(vision.attach, payload)
-    except UserInputError as error:
+    except (UserInputError, KeyError, TypeError, ValueError, IndexError) as error:
+        # as decode_command: a refused datum must not leave a hole in the model's seq order
         return envelope | {"validation_error": str(error)}
     return payload
 

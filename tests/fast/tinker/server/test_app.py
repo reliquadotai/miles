@@ -613,3 +613,17 @@ async def test_a_proto_body_with_a_bad_image_keeps_the_queue_envelope(service):
         result = await _poll(client, fb.json()["request_id"])
     assert result["category"] == "user" and "does not decode" in result["error"]
     assert service.backend.named("forward_backward") == []
+
+
+class _BrokenVision:
+    def attach(self, payload: dict) -> None:
+        raise ValueError("zip() argument 2 is shorter than argument 1")
+
+
+async def test_an_unexpected_attach_error_still_settles_in_seq_order(service):
+    async with await _vision_client(service, _BrokenVision()) as client:
+        model_id = await _created(client)
+        fb = await client.post("/api/v1/forward_backward", json=_image_fb_body(model_id, 1), headers=_headers())
+        assert fb.status_code == 200
+        result = await _poll(client, fb.json()["request_id"])
+    assert result["category"] == "user" and "shorter" in result["error"]
