@@ -234,6 +234,18 @@ async def test_sdk_042_creates_a_model_by_loading_a_checkpoint(client):
     assert (await _poll(client, saved["request_id"]))["path"] == f"tinker://{loaded['model_id']}/weights/next"
 
 
+async def test_create_via_load_accepts_the_cookbook_user_metadata(client):
+    """tinker_cookbook resumes with the ServiceClient's recipe metadata on the load; create_model ignores it too."""
+    path = await _saved_checkpoint(client, rank=8)
+    session_id = (await client.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
+    body = {"session_id": session_id, "model_seq_id": 0, "path": path, "optimizer": True, "type": "load_weights",
+            "user_metadata": {"recipe": "reliquary-lora-rl"}}
+    loaded = await client.post("/api/v1/load_weights", json=body, headers=_headers())
+    assert loaded.status_code == 200, loaded.text
+    result = await _poll(client, loaded.json()["request_id"])
+    assert result["model_id"] == f"{session_id}:train:0"
+
+
 async def test_a_create_via_load_of_a_foreign_or_sampler_checkpoint_is_refused(client):
     path = await _saved_checkpoint(client)
     session_b = (await client.post("/api/v1/create_session", json={}, headers=_headers("tenant-b"))).json()
@@ -468,3 +480,49 @@ async def test_a_mirror_failure_maps_to_its_status(client, service, monkeypatch,
     monkeypatch.setattr(service, "delete_checkpoint", refused)
     reply = await client.delete("/api/v1/training_runs/m/checkpoints/weights/x", headers=_headers())
     assert reply.status_code == status and "said no" in reply.json()["error"]
+
+
+@pytest.fixture
+async def fresh_gateway(tmp_path):
+    """A gateway on an empty checkpoint root, whose market indexes ``tinker://sess:train:0/weights/000010``."""
+    from contextlib import suppress
+
+    from tests.fast.tinker.harness import CheckpointMarket, make_config, make_restoring_service, weights_checkpoint_files
+
+    market = CheckpointMarket()
+    market.put("sess:train:0", "weights", "000010", "0123456789abcdef", weights_checkpoint_files(make_config(tmp_path)))
+    service = make_restoring_service(tmp_path / "fresh", market)
+    run_task = asyncio.create_task(service.run())
+    transport = httpx.ASGITransport(app=build_app(service))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+            http.service = service
+            yield http
+    finally:
+        run_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await run_task
+
+
+RESTORED_PATH = "tinker://sess:train:0/weights/000010"
+
+
+async def test_create_via_load_on_fresh_gateway_fetches_from_market(fresh_gateway, caplog):
+    import logging
+
+    session_id = (await fresh_gateway.post("/api/v1/create_session", json={}, headers=_headers())).json()["session_id"]
+    body = {"session_id": session_id, "model_seq_id": 0, "path": RESTORED_PATH, "optimizer": True, "type": "load_weights"}
+    with caplog.at_level(logging.INFO, logger="miles.tinker"):
+        loaded = (await fresh_gateway.post("/api/v1/load_weights", json=body, headers=_headers())).json()
+        result = await _poll(fresh_gateway, loaded["request_id"])
+    assert result == {"type": "load_weights", "model_id": f"{session_id}:train:0", "path": RESTORED_PATH}
+    assert fresh_gateway.service.models[loaded["model_id"]].lora_rank == 32
+    assert fresh_gateway.service.backend.named("load_slot")[-1]["source"]["load_optimizer"] is True
+    assert f"restored {RESTORED_PATH} commit=0123456789abcdef sha256=" in caplog.text
+    assert f"load_state {RESTORED_PATH} load_optimizer=True" in caplog.text
+
+
+async def test_weights_info_fetches_first(fresh_gateway):
+    reply = await fresh_gateway.post("/api/v1/weights_info", json={"tinker_path": RESTORED_PATH}, headers=_headers())
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["lora_rank"] == 32

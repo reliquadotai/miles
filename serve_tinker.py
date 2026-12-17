@@ -16,6 +16,7 @@ from miles.tinker.core.types import GatewayConfig
 from miles.tinker.full_training import FullTrainingBackend
 from miles.tinker.market_sampler import MarketBackend, drain, market_settings, mount_adapter_route
 from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
+from miles.tinker.restore import CheckpointRestorer
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app, internal_token
 from miles.tinker.server.encoding import assert_installed_sdk_version
@@ -134,7 +135,9 @@ async def serve(args, *, disposer: Disposer):
         task_id = args.tinker_task_id or task_id_from_market_url(args.tinker_market_url)
         assert task_id, "Tinker mode needs --tinker-task-id (or a market URL ending in /rl/<task_id>/trainer)"
         mirror = CheckpointMirror(args.tinker_market_url, token, task_id=task_id)
-    service = TinkerService(backend, config, mirror=mirror)
+    # a weights state a lost pod saved is fetched back from the order's bucket before a load
+    restore = None if mirror is None else CheckpointRestorer(mirror, backend, config.checkpoint_root).restore
+    service = TinkerService(backend, config, mirror=mirror, restore=restore)
     app = build_app(service, internal_token=internal_token())
     if market is not None:
         mount_adapter_route(app, market)

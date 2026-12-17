@@ -150,3 +150,52 @@ async def test_verdicts_are_forwarded_and_kept_on_failure():
     with suppress(asyncio.CancelledError):
         await backend.forward_verdicts(drain(queue), sleep=sleep)
     assert market.verdicts == [{"sample_id": "s1", "paid": True}] and not queue
+
+
+class FlakyMarket(Market):
+    """Drops the first replies of each kind: a read timeout, then a proxy 502."""
+
+    def __init__(self):
+        super().__init__()
+        self.drops = {"POST": [httpx.ReadTimeout(""), httpx.Response(502, text="<html>bad gateway</html>")],
+                      "GET": [httpx.ReadTimeout(""), httpx.Response(504, text="<html>timeout</html>")]}
+        self.posts = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/tinker/jobs":
+            self.posts += 1
+        drops = self.drops.get(request.method)
+        if drops and request.url.path != "/tinker/verdicts":
+            drop = drops.pop(0)
+            if isinstance(drop, Exception):
+                raise drop
+            return drop
+        return super().__call__(request)
+
+
+async def test_transient_market_errors_are_retried():
+    market, sleeps = FlakyMarket(), []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    backend = _market_backend(market, sleep=sleep)
+    out = await backend.sample(_payload(), None, None)
+    assert len(out["sequences"]) == 2, out
+    assert market.posts == 3 and len(market.jobs) == 1, "the same job resent, never a second one"
+    assert sleeps == [1.0, 2.0, 1.0, 2.0]
+
+
+async def test_an_unreachable_market_fails_the_sample_at_the_deadline():
+    clock = [0.0]
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    def down(request):
+        raise httpx.ConnectError("refused")
+
+    backend = _market_backend(down, sleep=sleep, now=lambda: clock[0], sample_timeout_s=60)
+    out = await backend.sample(_payload(), None, None)
+    assert out["error"].startswith("market unreachable: ConnectError refused")
+    assert 60 <= clock[0] < 80

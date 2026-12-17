@@ -73,14 +73,18 @@ def _assert_user_name(name: str) -> None:
 
 
 @contextmanager
-def write_adapter_dir(root: Path, name: str, *, tenant_digest: str | None = None):
+def write_adapter_dir(root: Path, name: str, *, tenant_digest: str | None = None, commit_id: str | None = None):
     """All ranks write into the yielded physical directory; the result is not visible until committed, and a failed
     write leaves nothing behind.
 
     ``tenant_digest``: the committer digests the tenant's key, so the key itself never reaches the writing ranks.
+    ``commit_id``: a commit written elsewhere and restored here keeps its id; None draws a new one.
     """
     _assert_user_name(name)
-    commit_id = broadcast_from_rank0(secrets.token_hex(_COMMIT_ID_NBYTES))
+    if commit_id is None:
+        commit_id = secrets.token_hex(_COMMIT_ID_NBYTES)
+    assert re.fullmatch(rf"[0-9a-f]{{{2 * _COMMIT_ID_NBYTES}}}", commit_id), f"bad commit id {commit_id!r}"
+    commit_id = broadcast_from_rank0(commit_id)
     path = _physical_dir(Path(root), name, commit_id)
     prepare_error = None
     if is_rank0():
