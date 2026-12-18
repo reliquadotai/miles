@@ -146,7 +146,7 @@ class TinkerService:
             else None
         )
         self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
-        # samples already given a verdict (forward-only or forward-backward), bounded
+        # samples already given a verdict, bounded; only a flagged forward-only pass skips them
         self._verdict_seen: collections.OrderedDict = collections.OrderedDict()
         # routing base: per sample, the routing statistic the market's group rule reads (job_id, index, cells_over,
         # cells), posted by the verdict sender
@@ -422,8 +422,12 @@ class TinkerService:
                 validate_batch_payload(op, payload, self.config)
             except UserInputError as error:
                 validation_error = str(error)
-        if validation_error is None and op in (CommandOp.FORWARD_BACKWARD, CommandOp.FORWARD_ONLY):
+        record = self._take_record_verdicts(op, payload)
+        if validation_error is None and (op == CommandOp.FORWARD_BACKWARD or record):
             self._mark_drawn_positions(tenant, payload)
+            if record:
+                for datum in payload["datums"]:
+                    datum["record_verdicts"] = True
         if validation_error is None and op.is_batch():
             self._attach_routing(tenant, payload)
         model_queue.submit(
@@ -439,6 +443,16 @@ class TinkerService:
         )
         self._wake.set()
         return future.request_id
+
+    @staticmethod
+    def _take_record_verdicts(op: CommandOp, payload: dict) -> bool:
+        """``loss_fn_config["record_verdicts"]`` is the gateway's, never the loss's: always removed on a batch
+        command; it opts a forward-only pass with a verified loss into marking and verdicts (any tenant)."""
+        config = payload.get("loss_fn_config")
+        if not op.is_batch() or not isinstance(config, dict) or "record_verdicts" not in config:
+            return False
+        flag = config.pop("record_verdicts") is True
+        return flag and op == CommandOp.FORWARD_ONLY and payload.get("loss_fn") in VERIFIED_LOSS_FNS
 
     def _mark_drawn_positions(self, tenant: str, payload: dict) -> None:
         """Tinker mode: every datum of a verified loss gets ``draw_keys``/``draw_mask`` from the sample registry (zero
@@ -465,19 +479,22 @@ class TinkerService:
                 matches = self.samples.match(tenant, tokens)
             datum["rollout_routed_experts"] = self.routing.pending(self.samples, matches, len(tokens) - 1)
 
-    def _record_sample_verdicts(self, refs, outputs) -> None:
+    def _record_sample_verdicts(self, refs, outputs, *, forward_only: bool = False) -> None:
         """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""
         for ref, output in zip(refs, outputs, strict=True):
             matches = ref.datum.get("sample_matches")
             if not matches or "gate" not in output:
                 continue
+            if forward_only and not ref.datum.get("record_verdicts"):
+                continue
             admitted = bool(output["gate"][0])
             gaps = output.get("gap") or []
             stochastic, match = output.get("stochastic") or [], output.get("match") or []
             for m in matches:
-                if m.sample_id in self._verdict_seen:
+                if forward_only and m.sample_id in self._verdict_seen:
                     continue
                 self._verdict_seen[m.sample_id] = None
+                self._verdict_seen.move_to_end(m.sample_id)
                 if len(self._verdict_seen) > VERDICT_SEEN_MAX:
                     self._verdict_seen.popitem(last=False)
                 cut = slice(m.target_start, m.target_start + m.length)
@@ -538,7 +555,7 @@ class TinkerService:
         assert len(outputs) == len(refs), f"unit returned {len(outputs)} outputs for {len(refs)} datums"
         routing_over = [output.pop("routing_over", None) for output in outputs]
         if self.samples is not None:
-            self._record_sample_verdicts(refs, outputs)
+            self._record_sample_verdicts(refs, outputs, forward_only=batch.op == CommandOp.FORWARD_ONLY)
         if self.samples is not None and batch.op == CommandOp.FORWARD_BACKWARD:
             if self.routing is not None:
                 self._record_routing_stats(refs, routing_over)
