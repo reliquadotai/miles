@@ -20,7 +20,8 @@ from miles.tinker.runtime import _build_train_data
 
 SHAPE = RoutingShape(layers=40, top_k=2, experts=8)
 SECRET = b"s" * 32
-# sample A: prompt [1, 2] + [3, 4] (rows 0..2); sample B: prompt [1..5] + [6, 7] (rows 0..5, 0..2 taken by A)
+# sample A: prompt [1, 2] + [3, 4] (rows 0..2, completion rows 1..2); sample B: prompt [1..5] + [6, 7] (rows 0..5,
+# 0..2 taken by A, completion rows 4..5)
 TOKENS = [1, 2, 3, 4, 5, 6, 7]
 ROUTING_OVER = [0, 2, 1, 0, 0, 3]
 
@@ -114,15 +115,16 @@ async def _no_sleep(seconds):
     pass
 
 
-async def test_stats_summed_over_sample_rows(run_service):
+async def test_stats_summed_over_sample_completion_rows(run_service):
     service = run_service()
     _register(service)
     await _train(service)
     market = Market()
     await _market_backend(market).post_routing_stats(drain(service.routing_stats)(), _no_sleep)
+    # A: completion rows 1, 2 (over 2 + 1); B: completion rows 4, 5 (over 0 + 3); prompt rows never count
     assert sorted(market.posts, key=lambda p: p["job_id"]) == [
-        {"job_id": "jobA", "index": 0, "cells_over": 3, "cells": 120},
-        {"job_id": "jobB", "index": 0, "cells_over": 3, "cells": 120},
+        {"job_id": "jobA", "index": 0, "cells_over": 3, "cells": 80},
+        {"job_id": "jobB", "index": 0, "cells_over": 3, "cells": 80},
     ]
 
 
@@ -131,8 +133,35 @@ async def test_a_sample_with_dropped_routing_gets_no_post(run_service):
     _register(service)
     service.samples._samples["A"].routing = "not base64!"
     await _train(service)
-    # B now owns rows 0..5
-    assert list(service.routing_stats) == [{"job_id": "jobB", "index": 0, "cells_over": 6, "cells": 240}]
+    # B now owns rows 0..5, of which its completion rows 4, 5
+    assert list(service.routing_stats) == [{"job_id": "jobB", "index": 0, "cells_over": 3, "cells": 80}]
+
+
+async def test_a_long_prompt_counts_only_the_completion_rows(tmp_path):
+    prompt, completion = list(range(1, 51)), [51, 52, 53]
+    rows = len(prompt) + len(completion) - 1
+    # every prompt row over on all layers; completion rows 49, 50, 51 over on 1, 0, 2 layers
+    over = [SHAPE.layers] * (len(prompt) - 1) + [1, 0, 2]
+    service = TinkerService(StatsBackend(over), make_config(tmp_path, verify_samples=True), routing=DatumRouting(SHAPE))
+    task = asyncio.create_task(service.run())
+    try:
+        blob = _routing(rows, 7)
+        service.samples.register("tenant", "L", prompt, completion, [1] * len(completion),
+                                 {"miner": "5Miner", "job_id": "jobL", "index": 2},
+                                 routing=encode_routing(blob.tobytes()),
+                                 routing_sha256=hashlib.sha256(blob.tobytes()).hexdigest())
+        tokens = prompt + completion
+        n = len(tokens) - 1
+        model_id = await created_model(service)
+        datum = {"tokens": tokens, "target_tokens": tokens[1:], "target_len": n, "weights": [1.0] * n}
+        rid = service.submit("tenant", "forward_backward", fb_payload(model_id, 1, [datum]))
+        settled = await await_settled(service, "tenant", rid)
+        assert settled.error is None, settled.error
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    assert list(service.routing_stats) == [{"job_id": "jobL", "index": 2, "cells_over": 3, "cells": 3 * SHAPE.layers}]
 
 
 async def test_stats_post_failure_does_not_block(run_service, caplog):

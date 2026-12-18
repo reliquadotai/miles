@@ -105,6 +105,8 @@ class PendingRouting:
     samples: list[tuple[int, int, str, str, str | None]] = field(default_factory=list)
     # sample_id -> the sample's meta (job_id, index)
     meta: dict[str, dict] = field(default_factory=dict)
+    # sample_id -> its completion rows [lo, hi): datum rows [start + P - 1, start + P + C - 1)
+    completion: dict[str, tuple[int, int]] = field(default_factory=dict)
     # set by build: sample_id -> the datum rows replayed from that sample
     replayed_rows: dict[str, np.ndarray] | None = None
 
@@ -120,6 +122,16 @@ class PendingRouting:
         self.replayed_rows = {
             sample_id: rows for i, sample_id in enumerate(ids) if (rows := np.flatnonzero(owner == i)).size
         }
+        return out
+
+    def completion_rows(self) -> dict[str, np.ndarray]:
+        """After build: per sample, the replayed rows it won that are its completion rows."""
+        out = {}
+        for sample_id, rows in (self.replayed_rows or {}).items():
+            lo, hi = self.completion.get(sample_id, (0, 0))
+            kept = rows[(rows >= lo) & (rows < hi)]
+            if kept.size:
+                out[sample_id] = kept
         return out
 
 
@@ -154,6 +166,7 @@ class DatumRouting:
                 out.samples.append((match.start, match.rows, match.sample_id, text,
                                     registry.routing_digest(match.sample_id)))
                 out.meta[match.sample_id] = match.meta
+                out.completion[match.sample_id] = (match.target_start, match.target_start + match.length)
         return out
 
     def for_datum(self, registry, matches, n_rows: int) -> np.ndarray:

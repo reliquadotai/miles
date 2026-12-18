@@ -487,13 +487,14 @@ class TinkerService:
                 })
 
     def _record_routing_stats(self, refs, routing_over) -> None:
-        """Per sample with replayed rows: ``cells_over`` sums ``routing_over`` over them, ``cells`` = rows x layers."""
+        """Per sample, over the completion rows replayed from it (its prompt rows never count): ``cells_over`` sums
+        ``routing_over`` over them, ``cells`` = rows x layers."""
         for ref, over in zip(refs, routing_over, strict=True):
-            replayed = getattr(ref.datum.get("rollout_routed_experts"), "replayed_rows", None)
-            if over is None or not replayed:
+            pending = ref.datum.get("rollout_routed_experts")
+            if over is None or getattr(pending, "replayed_rows", None) is None:
                 continue
-            meta = ref.datum["rollout_routed_experts"].meta
-            for sample_id, rows in replayed.items():
+            meta = pending.meta
+            for sample_id, rows in pending.completion_rows().items():
                 draw = meta.get(sample_id) or {}
                 job_id, index = draw.get("job_id"), draw.get("index")
                 if job_id is None or index is None:
