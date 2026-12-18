@@ -267,6 +267,12 @@ def drain(queue) -> Callable[[], list[dict]]:
     return take
 
 
+def forward_service_verdicts(market: MarketBackend, service) -> Awaitable[None]:
+    """The verdict forwarder of ``service``; on a routing base it also drains ``service.routing_stats``."""
+    stats = drain(service.routing_stats) if service.routing is not None else None
+    return market.forward_verdicts(drain(service.sample_verdicts), take_routing_stats=stats)
+
+
 def mount_adapter_route(app, market: MarketBackend) -> None:
     """``GET /market/adapters/{sha256}``: the tar of an adapter this gateway sent to the market."""
     from fastapi import Response

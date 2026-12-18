@@ -224,3 +224,26 @@ async def test_runtime_returns_routing_over_per_datum():
     datum = {"tokens": [1, 2, 3], "target_tokens": [2, 3], "target_len": n, "weights": [1.0] * n}
     [output] = await backend.forward_backward(1, [(0, datum)], "cross_entropy", {})
     assert output["routing_over"] == [0, 3]
+
+
+@pytest.mark.parametrize("routing", [True, False])
+async def test_the_gateway_forwarder_drains_the_stats_only_on_a_routing_base(tmp_path, routing):
+    from miles.tinker.market_sampler import forward_service_verdicts
+
+    service = TinkerService(StatsBackend(), make_config(tmp_path, verify_samples=True),
+                            routing=DatumRouting(SHAPE) if routing else None)
+    service.sample_verdicts.append({"sample_id": "s"})
+    service.routing_stats.append({"job_id": "j", "index": 0, "cells_over": 1, "cells": 40})
+    seen = {}
+
+    class Recorder:
+        async def forward_verdicts(self, take, take_routing_stats=None):
+            seen["verdicts"] = take()
+            seen["stats"] = None if take_routing_stats is None else take_routing_stats()
+
+    await forward_service_verdicts(Recorder(), service)
+    assert seen["verdicts"] == [{"sample_id": "s"}]
+    if routing:
+        assert seen["stats"] == [{"job_id": "j", "index": 0, "cells_over": 1, "cells": 40}]
+    else:
+        assert seen["stats"] is None
