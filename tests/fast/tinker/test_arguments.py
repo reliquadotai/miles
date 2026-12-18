@@ -69,3 +69,31 @@ class TestTinkerRouting:
     def test_bad_routing_shape_is_refused(self) -> None:
         with pytest.raises(ValueError, match="--tinker-routing"):
             configure_tinker_args(_tinker_args(tinker_routing="40,8"))
+
+
+class TestTinkerRoutingShapeMatchesTheModel:
+    @staticmethod
+    def _checkpoint(tmp_path):
+        import json
+
+        from tests.fast.fixtures.qwen4_fixtures import load_qwen4_config
+
+        (tmp_path / "config.json").write_text(json.dumps(load_qwen4_config()))
+        return str(tmp_path)
+
+    def _args(self, tmp_path, routing):
+        return _tinker_args(tinker_routing=routing, tinker_routing_stats_epsilon=0.1, use_rollout_routing_replay=False,
+                            rollout_routing_stats_epsilon=None, hf_checkpoint=self._checkpoint(tmp_path))
+
+    def test_the_hf_config_shape_boots(self, tmp_path) -> None:
+        args = self._args(tmp_path, "40,8,256")
+        configure_tinker_args(args)
+        assert args.use_rollout_routing_replay is True
+
+    @pytest.mark.parametrize(
+        "routing,field",
+        [("48,8,256", "num_hidden_layers"), ("40,4,256", "num_experts_per_tok"), ("40,8,128", "num_experts")],
+    )
+    def test_a_shape_unlike_the_hf_config_is_refused(self, tmp_path, routing, field) -> None:
+        with pytest.raises(ValueError, match=field):
+            configure_tinker_args(self._args(tmp_path, routing))
