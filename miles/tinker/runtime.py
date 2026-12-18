@@ -267,7 +267,8 @@ class MilesBackend:
     async def _execute_batch(
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
-        train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
+        # off the event loop: the routing decode (zlib, sort, sha256, int32 fill) is CPU work
+        train_data = await asyncio.to_thread(_build_train_data, _pad_to_dp_multiple(slot_datums, self.dp_size))
         if self.full_training:
             if any(slot != 0 for slot, _ in slot_datums):
                 raise UserInputError("full training has one model in slot zero")
