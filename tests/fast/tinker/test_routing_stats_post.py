@@ -182,6 +182,25 @@ async def test_stats_post_failure_does_not_block(run_service, caplog):
     assert len([r for r in caplog.records if "dropped" in r.getMessage()]) == 1
 
 
+async def test_a_non_transport_http_error_drops_the_stat_without_killing_the_forwarder(caplog):
+    market = Market([httpx.DecodingError("bad body")] * 4 + [httpx.Response(200, json={"ok": True})])
+    backend = _market_backend(market)
+    stats = collections.deque([{"job_id": "j", "index": 0, "cells_over": 1, "cells": 40}])
+    flushes = []
+
+    async def sleep(seconds):
+        flushes.append(seconds)
+        if len(flushes) == 5:  # after the first flush's 3 retries
+            stats.append({"job_id": "j", "index": 1, "cells_over": 0, "cells": 40})
+        if len(flushes) > 5:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.WARNING, logger="miles.tinker.market_sampler"), suppress(asyncio.CancelledError):
+        await backend.forward_routing_stats(drain(stats), sleep=sleep)
+    assert [p["index"] for p in market.posts] == [0, 0, 0, 0, 1]
+    assert len([r for r in caplog.records if "dropped" in r.getMessage()]) == 1
+
+
 async def test_a_404_is_final(caplog):
     market = Market([httpx.Response(404, json={"error": "no such commitment"})])
     with caplog.at_level(logging.WARNING, logger="miles.tinker.market_sampler"):

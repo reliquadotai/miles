@@ -240,7 +240,7 @@ class MarketBackend:
         await asyncio.gather(*(post(stat) for stat in fresh))
 
     async def _post_routing_stat(self, stat: dict, sleep: Callable[[float], Awaitable]) -> None:
-        """5xx and network errors are retried ``ROUTING_STATS_RETRIES`` times, then the statistic is dropped; a 404
+        """5xx and httpx errors are retried ``ROUTING_STATS_RETRIES`` times, then the statistic is dropped; a 404
         (commitment unknown or expired) is final."""
         url = f"{self.market_url}/tinker/routing-stats"
         for attempt in range(ROUTING_STATS_RETRIES + 1):
@@ -255,7 +255,8 @@ class MarketBackend:
                                        reply.status_code, reply.text[:200])
                     return
                 problem = f"HTTP {reply.status_code}"
-            except httpx.TransportError as error:
+            # any httpx error (a decoding error too): the forwarder task must outlive it
+            except httpx.HTTPError as error:
                 problem = f"{type(error).__name__} {error}".strip()
             if attempt < ROUTING_STATS_RETRIES:
                 await sleep(RETRY_BACKOFF_S[attempt])
