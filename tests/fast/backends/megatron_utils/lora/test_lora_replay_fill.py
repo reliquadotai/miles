@@ -8,6 +8,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
 
 from miles.utils import replay_base
 
@@ -169,3 +170,58 @@ def test_replay_actor_registers_moe_list():
     }
     assert ("routing_replay_manager.register_replay_list_func", "register_replay_list_moe") in assigned
     assert ("routing_replay_manager.stats_epsilon", "self.args.rollout_routing_stats_epsilon") in assigned
+
+
+def _enable_routing_replay(monkeypatch):
+    # host-side record, without pinned memory
+    monkeypatch.setattr(replay_base, "current_platform", SimpleNamespace(dynamic_shapes=False))
+    manager = replay_base.routing_replay_manager
+    manager.enabled = True
+    manager.replays = [replay_base.Replay()]
+    return manager.replays[0]
+
+
+def test_a_failed_fill_clears_the_replays_for_the_next_unit(unit, monkeypatch):
+    model, events = unit
+    replay = _enable_routing_replay(monkeypatch)
+    replay_data = sys.modules["miles.backends.training_utils.replay.data"]
+
+    def fill_then_fail(**kwargs):
+        kwargs["replay_list"][0].record(torch.zeros(2, 1))
+        raise AssertionError("shape mismatch")
+
+    monkeypatch.setattr(replay_data, "fill_replay_data", fill_then_fail)
+    with pytest.raises(AssertionError, match="shape mismatch"):
+        _run(model, _args(use_rollout_routing_replay=True))
+    assert replay.top_indices_list == [] and replay.forward_index == 0
+    assert all(m.stage == "fallthrough" for m in replay_base.all_replay_managers)
+
+    seen = []
+
+    def fill(**kwargs):
+        seen.append(len(kwargs["replay_list"][0].top_indices_list))
+        kwargs["replay_list"][0].record(torch.ones(2, 1))
+
+    monkeypatch.setattr(replay_data, "fill_replay_data", fill)
+    _run(model, _args(use_rollout_routing_replay=True))
+    assert seen == [0], "the next unit fills an empty replay list"
+
+
+def test_a_failed_pass_clears_the_replays(unit, monkeypatch):
+    model, events = unit
+    replay = _enable_routing_replay(monkeypatch)
+    replay_data = sys.modules["miles.backends.training_utils.replay.data"]
+    def fill(**kwargs):
+        kwargs["replay_list"][0].record(torch.ones(2, 1))
+
+    monkeypatch.setattr(replay_data, "fill_replay_data", fill)
+
+    def failing_pass(*args, **kwargs):
+        assert len(replay.top_indices_list) == 1
+        raise RuntimeError("pass failed")
+
+    monkeypatch.setattr(model, "run_forward_backward_pass", failing_pass)
+    with pytest.raises(RuntimeError, match="pass failed"):
+        _run(model, _args(use_rollout_routing_replay=True))
+    assert replay.top_indices_list == []
+    assert all(m.stage == "fallthrough" for m in replay_base.all_replay_managers)

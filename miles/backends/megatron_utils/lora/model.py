@@ -24,17 +24,17 @@ def _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, 
     if not any(uses_rollout_replay(args, m) for m in all_replay_managers):
         yield
         return
-    fill_rollout_replay_data(
-        args=args,
-        models=model,
-        data_iterator=data_iterator,
-        num_microbatches=num_microbatches,
-        rollout_data=rollout_data,
-    )
     old_stages = [m.stage for m in all_replay_managers]
-    for m in all_replay_managers:
-        m.stage = "replay_forward" if forward_only else "replay_backward"
     try:
+        fill_rollout_replay_data(
+            args=args,
+            models=model,
+            data_iterator=data_iterator,
+            num_microbatches=num_microbatches,
+            rollout_data=rollout_data,
+        )
+        for m in all_replay_managers:
+            m.stage = "replay_forward" if forward_only else "replay_backward"
         yield
     finally:
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
