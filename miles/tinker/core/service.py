@@ -58,9 +58,6 @@ logger = logging.getLogger(__name__)
 _SDK_FINISH_RETRY_S = 300.0
 
 
-VERDICT_SEEN_MAX = 200_000
-
-
 class _EndedSession(NamedTuple):
     tenant: str
     lease_expired: bool
@@ -146,8 +143,6 @@ class TinkerService:
             else None
         )
         self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
-        # samples already given a verdict (forward-only or forward-backward), bounded
-        self._verdict_seen: collections.OrderedDict = collections.OrderedDict()
         # routing base: per sample, the routing statistic the market's group rule reads (job_id, index, cells_over,
         # cells), posted by the verdict sender
         self.routing_stats: collections.deque = collections.deque(maxlen=100_000)
@@ -422,7 +417,7 @@ class TinkerService:
                 validate_batch_payload(op, payload, self.config)
             except UserInputError as error:
                 validation_error = str(error)
-        if validation_error is None and op in (CommandOp.FORWARD_BACKWARD, CommandOp.FORWARD_ONLY):
+        if validation_error is None and op == CommandOp.FORWARD_BACKWARD:
             self._mark_drawn_positions(tenant, payload)
         if validation_error is None and op.is_batch():
             self._attach_routing(tenant, payload)
@@ -475,11 +470,6 @@ class TinkerService:
             gaps = output.get("gap") or []
             stochastic, match = output.get("stochastic") or [], output.get("match") or []
             for m in matches:
-                if m.sample_id in self._verdict_seen:
-                    continue
-                self._verdict_seen[m.sample_id] = None
-                if len(self._verdict_seen) > VERDICT_SEEN_MAX:
-                    self._verdict_seen.popitem(last=False)
                 cut = slice(m.target_start, m.target_start + m.length)
                 span = gaps[cut]
                 max_gap = max(span, default=0.0)
@@ -537,9 +527,8 @@ class TinkerService:
 
         assert len(outputs) == len(refs), f"unit returned {len(outputs)} outputs for {len(refs)} datums"
         routing_over = [output.pop("routing_over", None) for output in outputs]
-        if self.samples is not None:
-            self._record_sample_verdicts(refs, outputs)
         if self.samples is not None and batch.op == CommandOp.FORWARD_BACKWARD:
+            self._record_sample_verdicts(refs, outputs)
             if self.routing is not None:
                 self._record_routing_stats(refs, routing_over)
         for ref, output in zip(refs, outputs, strict=True):
