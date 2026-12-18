@@ -422,10 +422,13 @@ class TinkerService:
                 validate_batch_payload(op, payload, self.config)
             except UserInputError as error:
                 validation_error = str(error)
-        record = self._take_record_verdicts(op, payload)
-        if validation_error is None and (op == CommandOp.FORWARD_BACKWARD or record):
+        flagged = self._take_record_verdicts(op, payload)
+        if flagged:
+            # in the pack key: flagged and plain forward-only commands never share a batch
+            payload["record_verdicts"] = True
+        if validation_error is None and (op == CommandOp.FORWARD_BACKWARD or flagged):
             self._mark_drawn_positions(tenant, payload)
-            if record:
+            if flagged:
                 for datum in payload["datums"]:
                     datum["record_verdicts"] = True
         if validation_error is None and op.is_batch():
@@ -451,7 +454,10 @@ class TinkerService:
         config = payload.get("loss_fn_config")
         if not op.is_batch() or not isinstance(config, dict) or "record_verdicts" not in config:
             return False
-        flag = config.pop("record_verdicts") is True
+        value = config.pop("record_verdicts")
+        # the proto codec carries numbers and text, not booleans
+        flag = value is True or (type(value) in (int, float) and value == 1) or (
+            isinstance(value, str) and value.strip().lower() == "true")
         return flag and op == CommandOp.FORWARD_ONLY and payload.get("loss_fn") in VERIFIED_LOSS_FNS
 
     def _mark_drawn_positions(self, tenant: str, payload: dict) -> None:

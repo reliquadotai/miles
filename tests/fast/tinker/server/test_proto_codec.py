@@ -129,3 +129,22 @@ def test_content_errors_preserve_the_model_queue_envelope(forward_only, invalid)
     assert op == ("forward_only" if forward_only else "forward_backward")
     assert decoded["model_id"] == "model-x" and decoded["seq_id"] == 7
     assert decoded["validation_error"]
+
+
+@pytest.mark.parametrize("flag", [True, 1.0, "true"])
+def test_record_verdicts_flag_survives_the_proto_path_and_is_accepted(flag):
+    from miles.tinker.core.service import TinkerService
+    from miles.tinker.core.types import CommandOp
+
+    datum = types.Datum(
+        model_input=types.ModelInput.from_ints(TOKENS[:-1]),
+        loss_fn_inputs={"target_tokens": TOKENS[1:], "weights": [1.0] * 4},
+    )
+    try:
+        fb = types.ForwardBackwardInput(data=[datum], loss_fn="cross_entropy", loss_fn_config={"record_verdicts": flag})
+    except Exception:
+        pytest.skip("SDK type refuses this value")
+    request = types.ForwardBackwardRequest(model_id="m", seq_id=1, forward_backward_input=fb)
+    _, decoded = decode_forward_backward_request(forward_backward_request_to_proto(request).SerializeToString())
+    assert TinkerService._take_record_verdicts(CommandOp.FORWARD_ONLY, decoded) is True
+    assert decoded["loss_fn_config"] == {}

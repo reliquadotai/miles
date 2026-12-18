@@ -276,3 +276,11 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+def test_partly_marked_batch_gets_default_marks():
+    marked = _datum([1, 2, 3], draw_keys=[5, 6], draw_mask=[1, 1], draw_temperature=[1.0, 1.0])
+    for order in ([marked, _datum([4, 5, 6])], [_datum([4, 5, 6]), marked]):
+        train_data = _build_train_data([(0, d) for d in order])
+        assert sorted(map(sum, train_data["draw_mask"])) == [0, 2]
+        assert all(len(m) == 2 for m in train_data["draw_keys"] + train_data["draw_temperature"])
