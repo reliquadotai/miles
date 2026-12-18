@@ -451,8 +451,10 @@ def run_forward_backward_pass(
     num_rollouts,
     forward_only=False,
     adapter_slots: BridgeAdapterSlots | None = None,
+    after_forward: Callable[[dict], None] | None = None,
 ):
-    """One pipeline forward/backward pass over the microbatches; no optimizer interaction."""
+    """One pipeline forward/backward pass over the microbatches; no optimizer interaction. ``after_forward``, if
+    set, gets each microbatch's batch right after its forward."""
 
     sampling_mask_keys = (
         ("rollout_sampling_mask_ids", "rollout_sampling_mask_offsets")
@@ -561,6 +563,10 @@ def run_forward_backward_pass(
                     fp32_output=batch.get("loss_fn") in ("gumbel_match", "reliquary_gate")
                     or args.loss_type not in ("policy_loss", "sft_loss", "score_centering"),
                 )
+
+        if after_forward is not None:
+            assert not return_schedule_plan, "after_forward needs the forward to run here"
+            after_forward(batch)
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage

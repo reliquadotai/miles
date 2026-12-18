@@ -59,19 +59,22 @@ def routing_over_rows(stats, total_lengths: Sequence[int], qkv_format: str) -> l
     return out
 
 
-def _attach_routing_over(args, data_iterator, per_datum_outputs: list[dict]) -> None:
-    """The routing statistic the market's group rule reads, as each datum's ``routing_over``."""
+def _routing_over_collector(args, forward_only: bool):
+    """``(after_forward, by_index)``: after each microbatch's train forward, the routing statistic the market's group
+    rule reads, per datum (by sample index); ``(None, None)`` when it is not computed."""
     m = routing_replay_manager
-    if m.stats_epsilon is None or m.stats_buffer is None or not uses_rollout_replay(args, m):
-        return
-    iterator = data_iterator[0]
-    iterator.reset()
-    batch = iterator.get_next(["sample_indices", "total_lengths"])
-    iterator.reset()
-    rows = routing_over_rows(m.stats_buffer, batch["total_lengths"], args.qkv_format)
-    by_index = {int(index): row for index, row in zip(batch["sample_indices"], rows, strict=True)}
-    for output in per_datum_outputs:
-        output["routing_over"] = by_index[int(output["sample_index"])]
+    if forward_only or m.stats_epsilon is None or not uses_rollout_replay(args, m):
+        return None, None
+    by_index: dict[int, object] = {}
+
+    def after_forward(batch: dict) -> None:
+        if m.stats_buffer is None:
+            return
+        rows = routing_over_rows(m.stats_buffer, list(batch["total_lengths"]), args.qkv_format)
+        m.stats_buffer = None  # each microbatch reads its own forward's buffer
+        by_index.update({int(i): row for i, row in zip(batch["sample_indices"], rows, strict=True)})
+
+    return after_forward, by_index
 
 
 def run_forward_backward(
@@ -100,6 +103,7 @@ def run_forward_backward(
         config.finalize_model_grads_func = None
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
+    after_forward, routing_over = _routing_over_collector(args, forward_only)
     with (
         _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, forward_only),
         nullcontext() if forward_only or defer_grad_sync else accumulate_gradients(model),
@@ -113,11 +117,13 @@ def run_forward_backward(
             num_rollouts=None,
             forward_only=forward_only,
             adapter_slots=adapter_slots,
+            after_forward=after_forward,
         )
-        per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
-        if not forward_only:
-            # one microbatch: the buffer holds this unit's train forward
-            _attach_routing_over(args, data_iterator, per_datum_outputs)
+    per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
+    if routing_over:
+        for output in per_datum_outputs:
+            if (row := routing_over.get(int(output["sample_index"]))) is not None:
+                output["routing_over"] = row
     dumper_phase_util.finalize(model)
 
     if get_parallel_state().is_pp_last_stage:

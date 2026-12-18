@@ -237,23 +237,19 @@ def test_routing_over_rows_slices_each_datum(unit):
     assert [r.tolist() for r in model.routing_over_rows(stats, [3, 4], "bshd")] == [[1, 2], [5, 6, 7]]
 
 
-def _stats_unit(model, monkeypatch, forward_only=False):
+def _stats_unit(model, monkeypatch, microbatches, forward_only=False):
+    """``microbatches``: (sample_indices, total_lengths, buffer) per microbatch, in pass order."""
     manager = replay_base.routing_replay_manager
     manager.stats_epsilon = 0.5
-    rollout = {"sample_indices": [4, 7], "total_lengths": [3, 4]}
 
-    class Iterator:
-        def reset(self):
-            pass
-
-        def get_next(self, keys):
-            return {k: rollout[k] for k in keys}
-
-    monkeypatch.setattr(model, "get_data_iterator", lambda args, m, data: ([Iterator()], [1]))
-
-    def run_pass(*args, **kwargs):
-        manager.stats_buffer = torch.tensor([1, 2, 0, 3, 4, 5, 0, 0], dtype=torch.int32)
-        return [{"per_datum": [{"sample_index": 7}, {"sample_index": 4}]}]
+    def run_pass(*args, after_forward=None, **kwargs):
+        per_datum = []
+        for indices, lengths, buffer in microbatches:
+            manager.stats_buffer = torch.tensor(buffer, dtype=torch.int32)
+            if after_forward is not None:
+                after_forward({"sample_indices": indices, "total_lengths": lengths})
+            per_datum.append({"per_datum": [{"sample_index": i} for i in reversed(indices)]})
+        return per_datum
 
     monkeypatch.setattr(model, "run_forward_backward_pass", run_pass)
     args = _args(use_rollout_routing_replay=True)
@@ -265,11 +261,21 @@ def _stats_unit(model, monkeypatch, forward_only=False):
 
 def test_work_unit_returns_routing_over_per_datum(unit, monkeypatch):
     model, _ = unit
-    per_datum = _stats_unit(model, monkeypatch)
+    per_datum = _stats_unit(model, monkeypatch, [([4, 7], [3, 4], [1, 2, 0, 3, 4, 5, 0, 0])])
     assert {o["sample_index"]: o["routing_over"].tolist() for o in per_datum} == {4: [1, 2], 7: [3, 4, 5]}
+
+
+def test_each_microbatch_gives_its_datums_their_own_counts(unit, monkeypatch):
+    model, _ = unit
+    per_datum = _stats_unit(model, monkeypatch, [
+        ([0, 2], [3, 2], [1, 2, 0, 6, 0, 0, 0, 0]),
+        ([1, 3], [4, 3], [3, 4, 5, 0, 7, 8, 0, 0]),
+    ])
+    assert {o["sample_index"]: o["routing_over"].tolist() for o in per_datum} == {
+        0: [1, 2], 2: [6], 1: [3, 4, 5], 3: [7, 8]}
 
 
 def test_forward_only_returns_no_routing_over(unit, monkeypatch):
     model, _ = unit
-    per_datum = _stats_unit(model, monkeypatch, forward_only=True)
+    per_datum = _stats_unit(model, monkeypatch, [([4, 7], [3, 4], [1, 2, 0, 3, 4, 5, 0, 0])], forward_only=True)
     assert all("routing_over" not in o for o in per_datum)

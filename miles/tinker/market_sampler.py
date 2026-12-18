@@ -44,6 +44,7 @@ SAMPLE_TIMEOUT_S = 900.0
 VERDICT_FLUSH_S = 10.0
 RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 ROUTING_STATS_RETRIES = 3
+ROUTING_STATS_TIMEOUT_S = 10.0
 ROUTING_STATS_CONCURRENCY = 32
 # (job_id, index) already posted, oldest dropped first
 ROUTING_STATS_SEEN = 200_000
@@ -195,10 +196,8 @@ class MarketBackend:
         raise AssertionError("unreachable")
 
     async def forward_verdicts(self, take: Callable[[], list[dict]],
-                               sleep: Callable[[float], Awaitable] = asyncio.sleep,
-                               take_routing_stats: Callable[[], list[dict]] | None = None) -> None:
-        """Posts the service's sample verdicts to the market every ``VERDICT_FLUSH_S`` (kept on failure), then its
-        routing statistics (``post_routing_stats``)."""
+                               sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """Posts the service's sample verdicts to the market every ``VERDICT_FLUSH_S`` (kept on failure)."""
         pending: list[dict] = []
         while True:
             await sleep(VERDICT_FLUSH_S)
@@ -211,8 +210,14 @@ class MarketBackend:
                         pending = []
                 except httpx.HTTPError as error:
                     logger.warning("verdicts not delivered (%s); kept for the next flush", error)
-            if take_routing_stats is not None:
-                await self.post_routing_stats(take_routing_stats(), sleep)
+
+    async def forward_routing_stats(self, take: Callable[[], list[dict]],
+                                    sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """Posts the service's routing statistics every ``VERDICT_FLUSH_S``; its own task, so a slow stats route
+        never delays the verdicts."""
+        while True:
+            await sleep(VERDICT_FLUSH_S)
+            await self.post_routing_stats(take(), sleep)
 
     async def post_routing_stats(self, stats: list[dict],
                                  sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
@@ -240,7 +245,7 @@ class MarketBackend:
         url = f"{self.market_url}/tinker/routing-stats"
         for attempt in range(ROUTING_STATS_RETRIES + 1):
             try:
-                reply = await self._http.post(url, json=stat, headers=self._headers)
+                reply = await self._http.post(url, json=stat, headers=self._headers, timeout=ROUTING_STATS_TIMEOUT_S)
                 if reply.status_code == 404:
                     logger.debug("routing stats %s/%s: no such commitment", stat["job_id"], stat["index"])
                     return
@@ -267,10 +272,14 @@ def drain(queue) -> Callable[[], list[dict]]:
     return take
 
 
-def forward_service_verdicts(market: MarketBackend, service) -> Awaitable[None]:
-    """The verdict forwarder of ``service``; on a routing base it also drains ``service.routing_stats``."""
-    stats = drain(service.routing_stats) if service.routing is not None else None
-    return market.forward_verdicts(drain(service.sample_verdicts), take_routing_stats=stats)
+def market_forwarders(market: MarketBackend, service,
+                      sleep: Callable[[float], Awaitable] = asyncio.sleep) -> list[Awaitable[None]]:
+    """The gateway's market forwarders, one task each: the verdicts; on a routing base also the routing
+    statistics."""
+    forwarders = [market.forward_verdicts(drain(service.sample_verdicts), sleep)]
+    if service.routing is not None:
+        forwarders.append(market.forward_routing_stats(drain(service.routing_stats), sleep))
+    return forwarders
 
 
 def mount_adapter_route(app, market: MarketBackend) -> None:

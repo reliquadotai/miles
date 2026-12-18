@@ -192,7 +192,7 @@ async def test_forward_only_records_no_stats(run_service):
     assert settled.error is None and not service.routing_stats
 
 
-async def test_the_verdict_sender_posts_the_stats():
+async def test_the_stats_forwarder_posts_the_stats():
     market = Market()
     backend = _market_backend(market)
     queue = collections.deque([{"job_id": "j", "index": 1, "cells_over": 0, "cells": 40}])
@@ -204,7 +204,7 @@ async def test_the_verdict_sender_posts_the_stats():
             raise asyncio.CancelledError
 
     with suppress(asyncio.CancelledError):
-        await backend.forward_verdicts(lambda: [], sleep=sleep, take_routing_stats=drain(queue))
+        await backend.forward_routing_stats(drain(queue), sleep=sleep)
     assert market.posts == [{"job_id": "j", "index": 1, "cells_over": 0, "cells": 40}] and not queue
 
 
@@ -226,24 +226,70 @@ async def test_runtime_returns_routing_over_per_datum():
     assert output["routing_over"] == [0, 3]
 
 
-@pytest.mark.parametrize("routing", [True, False])
-async def test_the_gateway_forwarder_drains_the_stats_only_on_a_routing_base(tmp_path, routing):
-    from miles.tinker.market_sampler import forward_service_verdicts
+def _service(tmp_path, routing):
+    return TinkerService(StatsBackend(), make_config(tmp_path, verify_samples=True),
+                         routing=DatumRouting(SHAPE) if routing else None)
 
-    service = TinkerService(StatsBackend(), make_config(tmp_path, verify_samples=True),
-                            routing=DatumRouting(SHAPE) if routing else None)
+
+@pytest.mark.parametrize("routing", [True, False])
+async def test_the_gateway_forwards_the_stats_only_on_a_routing_base(tmp_path, routing):
+    from miles.tinker.market_sampler import market_forwarders
+
+    service = _service(tmp_path, routing)
     service.sample_verdicts.append({"sample_id": "s"})
     service.routing_stats.append({"job_id": "j", "index": 0, "cells_over": 1, "cells": 40})
-    seen = {}
+    calls = []
 
     class Recorder:
-        async def forward_verdicts(self, take, take_routing_stats=None):
-            seen["verdicts"] = take()
-            seen["stats"] = None if take_routing_stats is None else take_routing_stats()
+        async def forward_verdicts(self, take, sleep):
+            calls.append(("verdicts", take()))
 
-    await forward_service_verdicts(Recorder(), service)
-    assert seen["verdicts"] == [{"sample_id": "s"}]
+        async def forward_routing_stats(self, take, sleep):
+            calls.append(("stats", take()))
+
+    for forwarder in market_forwarders(Recorder(), service):
+        await forwarder
+    expected = [("verdicts", [{"sample_id": "s"}])]
     if routing:
-        assert seen["stats"] == [{"job_id": "j", "index": 0, "cells_over": 1, "cells": 40}]
-    else:
-        assert seen["stats"] is None
+        expected.append(("stats", [{"job_id": "j", "index": 0, "cells_over": 1, "cells": 40}]))
+    assert calls == expected
+
+
+async def test_hanging_stats_posts_do_not_delay_the_verdicts(tmp_path):
+    from miles.tinker.market_sampler import market_forwarders
+
+    verdicts, stats_timeouts, never = [], [], asyncio.Event()
+
+    async def market(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/routing-stats"):
+            stats_timeouts.append(request.extensions["timeout"]["read"])
+            await never.wait()
+        verdicts.extend(json.loads(request.content)["verdicts"])
+        return httpx.Response(200, json={"ok": True})
+
+    backend = MarketBackend(FakeBackend(), market_url="http://market/rl/trainer", token="tok", secret=SECRET,
+                            public_url="https://gw.example", http=httpx.AsyncClient(transport=httpx.MockTransport(market)))
+    service = _service(tmp_path, True)
+    service.routing_stats.append({"job_id": "j", "index": 0, "cells_over": 1, "cells": 40})
+    service.sample_verdicts.append({"sample_id": "s1"})
+
+    async def sleep(seconds):
+        await asyncio.sleep(0.01)
+
+    tasks = [asyncio.create_task(f) for f in market_forwarders(backend, service, sleep)]
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if verdicts:
+                break
+        service.sample_verdicts.append({"sample_id": "s2"})
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if len(verdicts) == 2:
+                break
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert stats_timeouts == [10.0], "the stats post hangs, with a 10 s timeout"
+    assert verdicts == [{"sample_id": "s1"}, {"sample_id": "s2"}]

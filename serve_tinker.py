@@ -14,7 +14,7 @@ from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
 from miles.tinker.full_training import FullTrainingBackend
-from miles.tinker.market_sampler import MarketBackend, forward_service_verdicts, market_settings, mount_adapter_route
+from miles.tinker.market_sampler import MarketBackend, market_forwarders, market_settings, mount_adapter_route
 from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
 from miles.tinker.restore import CheckpointRestorer
 from miles.tinker.routing import DatumRouting, parse_routing_shape
@@ -155,9 +155,10 @@ async def serve(args, *, disposer: Disposer):
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
     if market is not None:
-        verdict_task = asyncio.create_task(forward_service_verdicts(market, service))
-        verdict_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
-            "verdict forwarding stopped: %s", task.exception()))
+        for forwarder in market_forwarders(market, service):
+            forward_task = asyncio.create_task(forwarder)
+            forward_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
+                "market forwarding stopped: %s", task.exception()))
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
