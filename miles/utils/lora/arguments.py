@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from miles.backends.megatron_utils.lora.native import resolve_adapter_targets, validate_native_lora_args
+from miles.backends.megatron_utils.lora.native.registry import check_served_modules, native_only_spec
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.training_utils.checkpoint.adapter.adapter_exports import has_plain_peft_form
 from miles.backends.training_utils.checkpoint.adapter.parametrization import read_parametrization
@@ -74,8 +75,20 @@ def validate_lora_args(args):
     ), f"LoRA injection is not implemented for --train-backend {args.train_backend}; use megatron or torchtitan"
     assert args.lora_rank > 0, "LoRA requires a positive --lora-rank, including when loading an adapter"
     hf_config = load_hf_config(args.hf_checkpoint)
+    native_only = native_only_spec(hf_config.to_dict())
+    if native_only is not None and args.train_backend == "megatron" and args.megatron_to_hf_mode != "raw":
+        raise ValueError(
+            f"{native_only.name} LoRA trains on native LoRA only: pass --megatron-to-hf-mode raw "
+            f"(got {args.megatron_to_hf_mode})"
+        )
     args.hf_lora_targets = _resolve_lora_targets(args, hf_config)
     args.lora_adapter_targets = list(args.hf_lora_targets)
+    if native_only is not None:
+        # the exported adapter may hold only the modules the serving engine loads
+        selected = [
+            m for m in _hf_modules(hf_config) if any(matches_lora_target(m, t) for t in args.hf_lora_targets)
+        ]
+        check_served_modules(native_only, selected or args.hf_lora_targets)
     if args.lora_adapter_path is not None and not args.debug_rollout_only:
         _validate_megatron_bridge_source(args)
     if args.train_backend == "megatron" and args.megatron_to_hf_mode == "bridge":

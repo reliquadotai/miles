@@ -207,12 +207,13 @@ def resolve_adapter_targets(
     ``hf_modules`` lists the HF model's module names; when it is empty (custom HF
     implementations) the target selectors themselves are checked.
     """
+    _model_type, spec = resolve_config_spec(hf_config)
+    bridge = _bridge_remedy(spec)
     assert lora_type == "canonical_lora", (
         "native LoRA gives every HF projection its own lora_A, which is --lora-type canonical_lora; "
-        f"--lora-type {lora_type} shares one lora_A across each fused projection on bridge. Drop --lora-type, "
-        "or use --megatron-to-hf-mode bridge"
+        f"--lora-type {lora_type} shares one lora_A across each fused projection. Drop --lora-type"
+        f"{bridge}"
     )
-    _model_type, spec = resolve_config_spec(hf_config)
     assert (
         spec.experts is None or experts_shared_outer_loras
     ), f"native {spec.name} LoRA trains shared-outer expert adapters; pass --experts-shared-outer-loras"
@@ -221,12 +222,12 @@ def resolve_adapter_targets(
         return spec.fixed_targets.serving(hf_targets)
 
     selected = [module for module in hf_modules if any(matches_lora_target(module, t) for t in hf_targets)]
-    _check_served_modules(spec, selected or hf_targets)
+    check_served_modules(spec, selected or hf_targets)
     unattachable = [module for module in selected or hf_targets if not spec.attaches(module)]
     assert not unattachable, (
         f"native LoRA ({spec.name} spec) does not implement adapters for {unattachable[:8]}"
         f"{' ...' if len(unattachable) > 8 else ''}. Select supported projections (e.g. "
-        f"--target-modules {attention_target_modules_csv(hf_config)}) or use --megatron-to-hf-mode bridge."
+        f"--target-modules {attention_target_modules_csv(hf_config)}){bridge}."
     )
     _assert_shared_expert_up_proj_has_gate_proj(selected or hf_targets)
     if spec.linear_attention is None:
@@ -234,7 +235,22 @@ def resolve_adapter_targets(
     return spec.linear_attention.served_targets(selected or hf_targets, hf_targets)
 
 
-def _check_served_modules(spec: LoRAArchSpec, modules: list[str]) -> None:
+def _bridge_remedy(spec: LoRAArchSpec) -> str:
+    """A spec with a served-module allow-list runs on native LoRA only, so bridge is no remedy there."""
+    return "" if spec.served_modules is not None else ", or use --megatron-to-hf-mode bridge"
+
+
+def native_only_spec(hf_config: dict) -> LoRAArchSpec | None:
+    """The native spec of a family that trains on native LoRA only (it declares ``served_modules``), else None."""
+    text_config = hf_config.get("text_config") or {}
+    for model_type in (hf_config.get("model_type"), text_config.get("model_type")):
+        spec = MODEL_SPECS.get(model_type) if model_type else None
+        if spec is not None:
+            return spec if spec.served_modules is not None else None
+    return None
+
+
+def check_served_modules(spec: LoRAArchSpec, modules: list[str]) -> None:
     if spec.served_modules is None:
         return
     unserved = [module for module in modules if not any(fnmatchcase(module, p) for p in spec.served_modules)]
