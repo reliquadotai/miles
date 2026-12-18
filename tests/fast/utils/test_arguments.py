@@ -4538,3 +4538,56 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestRolloutRoutingReplayArgs:
+    @staticmethod
+    def _args(**overrides):
+        values = dict(
+            use_rollout_routing_replay=True,
+            rollout_routing_stats_epsilon=None,
+            train_backend="megatron",
+            moe_router_fusion=False,
+            moe_router_score_function="softmax",
+            moe_router_pre_softmax=False,
+            pipeline_model_parallel_size=1,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def _check(self, **overrides):
+        from miles.utils.arguments import _check_rollout_routing_replay_args
+
+        _check_rollout_routing_replay_args(self._args(**overrides))
+
+    def test_replay_and_stats_with_supported_router_pass(self):
+        self._check(rollout_routing_stats_epsilon=0.1)
+        self._check(use_rollout_routing_replay=False, moe_router_fusion=True)
+
+    def test_router_fusion_is_rejected(self):
+        with pytest.raises(ValueError, match="rollout routing replay needs --moe-router-fusion off"):
+            self._check(moe_router_fusion=True)
+
+    @pytest.mark.parametrize(
+        ("overrides", "match"),
+        [
+            ({"use_rollout_routing_replay": False}, "--use-rollout-routing-replay"),
+            ({"moe_router_score_function": "sigmoid"}, "--moe-router-score-function"),
+            ({"moe_router_pre_softmax": True}, "--moe-router-pre-softmax"),
+            ({"train_backend": "fsdp"}, "megatron"),
+        ],
+    )
+    def test_stats_need_softmax_router_logits(self, overrides, match):
+        with pytest.raises(ValueError, match=match):
+            self._check(rollout_routing_stats_epsilon=0.1, **overrides)
+
+    def test_stats_refuse_pipeline_parallel(self):
+        with pytest.raises(ValueError, match="routing stats need pipeline parallel 1"):
+            self._check(rollout_routing_stats_epsilon=0.1, pipeline_model_parallel_size=2)
+
+    def test_missing_megatron_attributes_take_defaults(self):
+        from miles.utils.arguments import _check_rollout_routing_replay_args
+
+        _check_rollout_routing_replay_args(
+            SimpleNamespace(use_rollout_routing_replay=True, rollout_routing_stats_epsilon=0.1, train_backend="megatron")
+        )

@@ -1087,6 +1087,30 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _check_rollout_routing_replay_args(args) -> None:
+    # the fused router top-k returns before the replay wrapper
+    fusion = getattr(args, "moe_router_fusion", False)  # config-access-exempt: megatron-only flag
+    if args.use_rollout_routing_replay and fusion:
+        raise ValueError("rollout routing replay needs --moe-router-fusion off")
+    if args.rollout_routing_stats_epsilon is None:
+        return
+    flag = "--rollout-routing-stats-epsilon"
+    if not args.use_rollout_routing_replay:
+        raise ValueError(f"{flag} needs --use-rollout-routing-replay")
+    if args.train_backend != "megatron":
+        raise ValueError(f"{flag} needs the megatron backend, got --train-backend {args.train_backend}")
+    # the top-k wrapper sees the raw router logits only with softmax after top-k
+    score_function = getattr(
+        args, "moe_router_score_function", "softmax"
+    )  # config-access-exempt: megatron-only flag
+    if score_function != "softmax":
+        raise ValueError(f"{flag} needs --moe-router-score-function softmax, got {score_function}")
+    if getattr(args, "moe_router_pre_softmax", False):  # config-access-exempt: megatron-only flag
+        raise ValueError(f"{flag} needs --moe-router-pre-softmax off")
+    if getattr(args, "pipeline_model_parallel_size", 1) > 1:  # config-access-exempt: megatron-only flag
+        raise ValueError("routing stats need pipeline parallel 1")
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1896,10 +1920,7 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
-    if args.rollout_routing_stats_epsilon is not None:
-        assert (
-            args.use_rollout_routing_replay and args.train_backend == "megatron"
-        ), "--rollout-routing-stats-epsilon needs --use-rollout-routing-replay on the megatron backend"
+    _check_rollout_routing_replay_args(args)
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
