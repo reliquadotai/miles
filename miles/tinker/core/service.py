@@ -143,6 +143,9 @@ class TinkerService:
             else None
         )
         self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
+        # routing base: per sample, the routing statistic the market's group rule reads (job_id, index, cells_over,
+        # cells), posted by the verdict sender
+        self.routing_stats: collections.deque = collections.deque(maxlen=100_000)
         # set by final_save(): training calls are refused from then on
         self.stopped = False
 
@@ -483,6 +486,25 @@ class TinkerService:
                     "paid": admitted and max_gap <= self.config.pay_gap,
                 })
 
+    def _record_routing_stats(self, refs, routing_over) -> None:
+        """Per sample with replayed rows: ``cells_over`` sums ``routing_over`` over them, ``cells`` = rows x layers."""
+        for ref, over in zip(refs, routing_over, strict=True):
+            replayed = getattr(ref.datum.get("rollout_routed_experts"), "replayed_rows", None)
+            if over is None or not replayed:
+                continue
+            meta = ref.datum["rollout_routed_experts"].meta
+            for sample_id, rows in replayed.items():
+                draw = meta.get(sample_id) or {}
+                job_id, index = draw.get("job_id"), draw.get("index")
+                if job_id is None or index is None:
+                    continue
+                self.routing_stats.append({
+                    "job_id": job_id,
+                    "index": int(index),
+                    "cells_over": int(sum(over[r] for r in rows)),
+                    "cells": len(rows) * self.routing.shape.layers,
+                })
+
     def retrieve_future(self, tenant: str, request_id: str) -> RequestFuture | None:
         return self.futures.get(request_id, tenant)
 
@@ -504,8 +526,11 @@ class TinkerService:
             return
 
         assert len(outputs) == len(refs), f"unit returned {len(outputs)} outputs for {len(refs)} datums"
+        routing_over = [output.pop("routing_over", None) for output in outputs]
         if self.samples is not None and batch.op == CommandOp.FORWARD_BACKWARD:
             self._record_sample_verdicts(refs, outputs)
+            if self.routing is not None:
+                self._record_routing_stats(refs, routing_over)
         for ref, output in zip(refs, outputs, strict=True):
             request = ref.request
             if request.record_output(ref.local_index, output):

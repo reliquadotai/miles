@@ -287,6 +287,9 @@ class MilesBackend:
                         "logprobs": datum_output["logprobs"].tolist(),
                         **{key: datum_output[key].tolist() for key in EXTRA_OUTPUTS if key in datum_output},
                     }
+                    if "routing_over" in datum_output:
+                        # gateway-only: the service takes it out before the client's result
+                        by_index[index]["routing_over"] = datum_output["routing_over"].tolist()
         outputs = [by_index[index] for index in range(len(slot_datums))]
         if loss_fn == "reliquary_gate":
             if method == "forward_backward":

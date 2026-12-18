@@ -10,7 +10,8 @@
   miner's, and who drew it (``draw_meta``): the service registers it, and the training forward that uses it verifies
   it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay);
 * on a routing base (``routing=True``) each job asks for ``routing: "upload"`` and each sequence keeps the market's
-  ``routing`` and ``routing_sha256``, registered with the sample.
+  ``routing`` and ``routing_sha256``, registered with the sample; the verdict sender also posts, once per sample,
+  the routing statistic the market's group rule reads (``/tinker/routing-stats``).
 
 Not served through the market: prompt logprobs (no prefill path on the miners) and string stop sequences (the draw
 is over tokens: stop token ids only).
@@ -27,6 +28,7 @@ import os
 import tarfile
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -41,6 +43,10 @@ RESULT_POLL_S = 20.0
 SAMPLE_TIMEOUT_S = 900.0
 VERDICT_FLUSH_S = 10.0
 RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
+ROUTING_STATS_RETRIES = 3
+ROUTING_STATS_CONCURRENCY = 32
+# (job_id, index) already posted, oldest dropped first
+ROUTING_STATS_SEEN = 200_000
 
 
 class _Unreachable(Exception):
@@ -93,6 +99,7 @@ class MarketBackend:
         self._now = now
         self._sleep = sleep
         self.adapters: dict[str, bytes] = {}          # sha256 -> tar, served to miners
+        self._stats_seen: OrderedDict[tuple[str, int], None] = OrderedDict()
         self._packed: dict[str, str] = {}             # adapter path -> sha256
 
     def __getattr__(self, name):
@@ -188,21 +195,66 @@ class MarketBackend:
         raise AssertionError("unreachable")
 
     async def forward_verdicts(self, take: Callable[[], list[dict]],
-                               sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
-        """Posts the service's sample verdicts to the market every ``VERDICT_FLUSH_S`` (kept on failure)."""
+                               sleep: Callable[[float], Awaitable] = asyncio.sleep,
+                               take_routing_stats: Callable[[], list[dict]] | None = None) -> None:
+        """Posts the service's sample verdicts to the market every ``VERDICT_FLUSH_S`` (kept on failure), then its
+        routing statistics (``post_routing_stats``)."""
         pending: list[dict] = []
         while True:
             await sleep(VERDICT_FLUSH_S)
             pending.extend(take())
-            if not pending:
+            if pending:
+                try:
+                    reply = await self._http.post(f"{self.market_url}/tinker/verdicts", json={"verdicts": pending},
+                                                  headers=self._headers)
+                    if reply.status_code == 200:
+                        pending = []
+                except httpx.HTTPError as error:
+                    logger.warning("verdicts not delivered (%s); kept for the next flush", error)
+            if take_routing_stats is not None:
+                await self.post_routing_stats(take_routing_stats(), sleep)
+
+    async def post_routing_stats(self, stats: list[dict],
+                                 sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """One ``POST /tinker/routing-stats`` per ``(job_id, index)`` not posted before."""
+        fresh = []
+        for stat in stats:
+            key = (stat["job_id"], stat["index"])
+            if key in self._stats_seen:
                 continue
+            self._stats_seen[key] = None
+            if len(self._stats_seen) > ROUTING_STATS_SEEN:
+                self._stats_seen.popitem(last=False)
+            fresh.append(stat)
+        gate = asyncio.Semaphore(ROUTING_STATS_CONCURRENCY)
+
+        async def post(stat: dict) -> None:
+            async with gate:
+                await self._post_routing_stat(stat, sleep)
+
+        await asyncio.gather(*(post(stat) for stat in fresh))
+
+    async def _post_routing_stat(self, stat: dict, sleep: Callable[[float], Awaitable]) -> None:
+        """5xx and network errors are retried ``ROUTING_STATS_RETRIES`` times, then the statistic is dropped; a 404
+        (commitment unknown or expired) is final."""
+        url = f"{self.market_url}/tinker/routing-stats"
+        for attempt in range(ROUTING_STATS_RETRIES + 1):
             try:
-                reply = await self._http.post(f"{self.market_url}/tinker/verdicts", json={"verdicts": pending},
-                                              headers=self._headers)
-                if reply.status_code == 200:
-                    pending = []
-            except httpx.HTTPError as error:
-                logger.warning("verdicts not delivered (%s); kept for the next flush", error)
+                reply = await self._http.post(url, json=stat, headers=self._headers)
+                if reply.status_code == 404:
+                    logger.debug("routing stats %s/%s: no such commitment", stat["job_id"], stat["index"])
+                    return
+                if reply.status_code < 500:
+                    if reply.status_code != 200:
+                        logger.warning("routing stats %s/%s refused: HTTP %s %s", stat["job_id"], stat["index"],
+                                       reply.status_code, reply.text[:200])
+                    return
+                problem = f"HTTP {reply.status_code}"
+            except httpx.TransportError as error:
+                problem = f"{type(error).__name__} {error}".strip()
+            if attempt < ROUTING_STATS_RETRIES:
+                await sleep(RETRY_BACKOFF_S[attempt])
+        logger.warning("routing stats %s/%s not delivered (%s); dropped", stat["job_id"], stat["index"], problem)
 
 
 def drain(queue) -> Callable[[], list[dict]]:

@@ -14,7 +14,7 @@ from miles.backends.training_utils.metrics.log_utils import aggregate_train_loss
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.replay.data import fill_rollout_replay_data, uses_rollout_replay
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
-from miles.utils.replay_base import all_replay_managers
+from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 from miles.utils.types import RolloutBatch
 
 
@@ -39,8 +39,39 @@ def _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, 
     finally:
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage
+            m.stats_buffer = None
             if m.enabled:
                 m.clear_all()
+
+
+def routing_over_rows(stats, total_lengths: Sequence[int], qkv_format: str) -> list:
+    """Per datum, ``stats`` at its rows (``total_length - 1``; row r is input token r). ``stats`` covers the
+    microbatch: thd packs the datums in order; bshd is ``[S, B]``."""
+    stats = stats.detach().to("cpu")
+    if qkv_format == "bshd":
+        by_position = stats.view(-1, len(total_lengths))
+        return [by_position[: n - 1, b].clone() for b, n in enumerate(total_lengths)]
+    assert stats.numel() >= sum(total_lengths), "routing stats shorter than the microbatch"
+    out, offset = [], 0
+    for n in total_lengths:
+        out.append(stats[offset : offset + n - 1].clone())
+        offset += n
+    return out
+
+
+def _attach_routing_over(args, data_iterator, per_datum_outputs: list[dict]) -> None:
+    """The routing statistic the market's group rule reads, as each datum's ``routing_over``."""
+    m = routing_replay_manager
+    if m.stats_epsilon is None or m.stats_buffer is None or not uses_rollout_replay(args, m):
+        return
+    iterator = data_iterator[0]
+    iterator.reset()
+    batch = iterator.get_next(["sample_indices", "total_lengths"])
+    iterator.reset()
+    rows = routing_over_rows(m.stats_buffer, batch["total_lengths"], args.qkv_format)
+    by_index = {int(index): row for index, row in zip(batch["sample_indices"], rows, strict=True)}
+    for output in per_datum_outputs:
+        output["routing_over"] = by_index[int(output["sample_index"])]
 
 
 def run_forward_backward(
@@ -83,7 +114,10 @@ def run_forward_backward(
             forward_only=forward_only,
             adapter_slots=adapter_slots,
         )
-    per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
+        per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
+        if not forward_only:
+            # one microbatch: the buffer holds this unit's train forward
+            _attach_routing_over(args, data_iterator, per_datum_outputs)
     dumper_phase_util.finalize(model)
 
     if get_parallel_state().is_pp_last_stage:

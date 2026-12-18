@@ -225,3 +225,51 @@ def test_a_failed_pass_clears_the_replays(unit, monkeypatch):
         _run(model, _args(use_rollout_routing_replay=True))
     assert replay.top_indices_list == []
     assert all(m.stage == "fallthrough" for m in replay_base.all_replay_managers)
+
+
+def test_routing_over_rows_slices_each_datum(unit):
+    model, _ = unit
+    # thd: datums of 3 and 4 tokens packed in order, then pad; a datum has total_length - 1 rows
+    stats = torch.tensor([1, 2, 0, 3, 4, 5, 0, 0], dtype=torch.int32)
+    assert [r.tolist() for r in model.routing_over_rows(stats, [3, 4], "thd")] == [[1, 2], [3, 4, 5]]
+    # bshd: [S, B] with S = 4, B = 2
+    stats = torch.tensor([[1, 5], [2, 6], [0, 7], [0, 0]], dtype=torch.int32).flatten()
+    assert [r.tolist() for r in model.routing_over_rows(stats, [3, 4], "bshd")] == [[1, 2], [5, 6, 7]]
+
+
+def _stats_unit(model, monkeypatch, forward_only=False):
+    manager = replay_base.routing_replay_manager
+    manager.stats_epsilon = 0.5
+    rollout = {"sample_indices": [4, 7], "total_lengths": [3, 4]}
+
+    class Iterator:
+        def reset(self):
+            pass
+
+        def get_next(self, keys):
+            return {k: rollout[k] for k in keys}
+
+    monkeypatch.setattr(model, "get_data_iterator", lambda args, m, data: ([Iterator()], [1]))
+
+    def run_pass(*args, **kwargs):
+        manager.stats_buffer = torch.tensor([1, 2, 0, 3, 4, 5, 0, 0], dtype=torch.int32)
+        return [{"per_datum": [{"sample_index": 7}, {"sample_index": 4}]}]
+
+    monkeypatch.setattr(model, "run_forward_backward_pass", run_pass)
+    args = _args(use_rollout_routing_replay=True)
+    args.qkv_format = "thd"
+    result = _run(model, args, forward_only=forward_only)
+    assert manager.stats_buffer is None, "reset after the unit"
+    return result["per_datum"]
+
+
+def test_work_unit_returns_routing_over_per_datum(unit, monkeypatch):
+    model, _ = unit
+    per_datum = _stats_unit(model, monkeypatch)
+    assert {o["sample_index"]: o["routing_over"].tolist() for o in per_datum} == {4: [1, 2], 7: [3, 4, 5]}
+
+
+def test_forward_only_returns_no_routing_over(unit, monkeypatch):
+    model, _ = unit
+    per_datum = _stats_unit(model, monkeypatch, forward_only=True)
+    assert all("routing_over" not in o for o in per_datum)

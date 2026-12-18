@@ -76,17 +76,21 @@ def decode_routing(text: str, shape: RoutingShape, rows: int, *, max_bytes: int)
     return arr
 
 
-def routing_rows_for(matches: Sequence[tuple[int, np.ndarray]], n_rows: int, shape: RoutingShape) -> np.ndarray:
+def routing_rows_for(matches: Sequence[tuple[int, np.ndarray]], n_rows: int, shape: RoutingShape,
+                     owner: np.ndarray | None = None) -> np.ndarray:
     """int32 ``(n_rows, layers, top_k)`` from ``(start, routing)`` pairs; by start, a row keeps the first routing
-    that covers it; ``NATURAL`` where none does."""
+    that covers it; ``NATURAL`` where none does. ``owner``, if given, gets each row's pair index (-1: none)."""
     out = np.full((n_rows, shape.layers, shape.top_k), NATURAL, dtype=np.int32)
     free = np.ones(n_rows, dtype=bool)
-    for start, routing in sorted(matches, key=lambda m: m[0]):
+    for i in sorted(range(len(matches)), key=lambda i: matches[i][0]):
+        start, routing = matches[i]
         end = min(start + len(routing), n_rows)
         if end <= start:
             continue
         take = free[start:end]
         out[start:end][take] = routing[: end - start][take]
+        if owner is not None:
+            owner[start:end][take] = i
         free[start:end] = False
     return out
 
@@ -99,14 +103,24 @@ class PendingRouting:
     registry: object
     n_rows: int
     samples: list[tuple[int, int, str, str, str | None]] = field(default_factory=list)
+    # sample_id -> the sample's meta (job_id, index)
+    meta: dict[str, dict] = field(default_factory=dict)
+    # set by build: sample_id -> the datum rows replayed from that sample
+    replayed_rows: dict[str, np.ndarray] | None = None
 
     def build(self) -> np.ndarray:
-        pairs = []
+        pairs, ids = [], []
         for start, rows, sample_id, text, digest in self.samples:
             routing = self.owner.decode(self.registry, sample_id, text, rows, digest)
             if routing is not None:
                 pairs.append((start, routing))
-        return routing_rows_for(pairs, self.n_rows, self.owner.shape)
+                ids.append(sample_id)
+        owner = np.full(self.n_rows, -1, dtype=np.int64)
+        out = routing_rows_for(pairs, self.n_rows, self.owner.shape, owner=owner)
+        self.replayed_rows = {
+            sample_id: rows for i, sample_id in enumerate(ids) if (rows := np.flatnonzero(owner == i)).size
+        }
+        return out
 
 
 class DatumRouting:
@@ -139,6 +153,7 @@ class DatumRouting:
             if text is not None:
                 out.samples.append((match.start, match.rows, match.sample_id, text,
                                     registry.routing_digest(match.sample_id)))
+                out.meta[match.sample_id] = match.meta
         return out
 
     def for_datum(self, registry, matches, n_rows: int) -> np.ndarray:
