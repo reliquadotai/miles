@@ -245,7 +245,7 @@ def _stats_unit(model, monkeypatch, microbatches, forward_only=False):
     def run_pass(*args, after_forward=None, **kwargs):
         per_datum = []
         for indices, lengths, buffer in microbatches:
-            manager.stats_buffer = torch.tensor(buffer, dtype=torch.int32)
+            manager.stats_buffer = None if buffer is None else torch.tensor(buffer, dtype=torch.int32)
             if after_forward is not None:
                 after_forward({"sample_indices": indices, "total_lengths": lengths})
             per_datum.append({"per_datum": [{"sample_index": i} for i in reversed(indices)]})
@@ -279,3 +279,16 @@ def test_forward_only_returns_no_routing_over(unit, monkeypatch):
     model, _ = unit
     per_datum = _stats_unit(model, monkeypatch, [([4, 7], [3, 4], [1, 2, 0, 3, 4, 5, 0, 0])], forward_only=True)
     assert all("routing_over" not in o for o in per_datum)
+
+
+def test_a_replayed_forward_without_stats_warns_once_per_work_unit(unit, monkeypatch, caplog):
+    import logging
+
+    model, _ = unit
+    with caplog.at_level(logging.WARNING):
+        per_datum = _stats_unit(model, monkeypatch, [([0], [3], None), ([1], [3], None)])
+        assert all("routing_over" not in o for o in per_datum)
+        warned = [r for r in caplog.records if "routing stats" in r.getMessage()]
+        assert len(warned) == 1, "one warning for the unit, not one per microbatch"
+        _stats_unit(model, monkeypatch, [([0], [3], None)])
+    assert len([r for r in caplog.records if "routing stats" in r.getMessage()]) == 2

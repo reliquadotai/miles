@@ -1,5 +1,6 @@
 """Multi-LoRA slot operations extending the shared Megatron model execution."""
 
+import logging
 from argparse import Namespace
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -16,6 +17,8 @@ from miles.backends.training_utils.replay.data import fill_rollout_replay_data, 
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 from miles.utils.types import RolloutBatch
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -66,9 +69,15 @@ def _routing_over_collector(args, forward_only: bool):
     if forward_only or m.stats_epsilon is None or not uses_rollout_replay(args, m):
         return None, None
     by_index: dict[int, object] = {}
+    warned = []
 
     def after_forward(batch: dict) -> None:
         if m.stats_buffer is None:
+            if not warned:
+                warned.append(True)
+                # once per work unit
+                logger.warning("a replayed forward left no routing stats buffer; its samples get no routing stats "
+                               "(first such microbatch: samples %s)", list(batch["sample_indices"]))
             return
         rows = routing_over_rows(m.stats_buffer, list(batch["total_lengths"]), args.qkv_format)
         m.stats_buffer = None  # each microbatch reads its own forward's buffer
