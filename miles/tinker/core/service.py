@@ -446,7 +446,8 @@ class TinkerService:
 
     def _attach_routing(self, tenant: str, payload: dict) -> None:
         """Routing base: every datum of a batch command gets ``rollout_routed_experts`` (``len(tokens) - 1`` rows),
-        outside its loss inputs; rows no matched sample covers take the router's own choice."""
+        outside its loss inputs; rows no matched sample covers take the router's own choice. Held as the matched
+        samples' transport texts; runtime decodes it when the batch is dispatched."""
         if self.routing is None or self.samples is None:
             return
         for datum in payload["datums"]:
@@ -454,7 +455,7 @@ class TinkerService:
             matches = datum.get("sample_matches")
             if matches is None:
                 matches = self.samples.match(tenant, tokens)
-            datum["rollout_routed_experts"] = self.routing.for_datum(self.samples, matches, len(tokens) - 1)
+            datum["rollout_routed_experts"] = self.routing.pending(self.samples, matches, len(tokens) - 1)
 
     def _record_sample_verdicts(self, refs, outputs) -> None:
         """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""

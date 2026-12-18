@@ -52,8 +52,12 @@ def test_decode_refuses_bad_blobs():
         decode_routing(encode_routing(dup.tobytes()), SHAPE, 3, max_bytes=1 << 20)
     unsorted = blob.copy()
     unsorted[2, 3] = unsorted[2, 3][::-1]
-    with pytest.raises(RoutingInvalid, match="sorted"):
-        decode_routing(encode_routing(unsorted.tobytes()), SHAPE, 3, max_bytes=1 << 20)
+    # as the market: an unsorted (row, layer) is accepted and returned sorted
+    assert np.array_equal(decode_routing(encode_routing(unsorted.tobytes()), SHAPE, 3, max_bytes=1 << 20), blob)
+    unsorted_dup = dup.copy()
+    unsorted_dup[1, 2] = unsorted_dup[1, 2][::-1]
+    with pytest.raises(RoutingInvalid, match="duplicate"):
+        decode_routing(encode_routing(unsorted_dup.tobytes()), SHAPE, 3, max_bytes=1 << 20)
     with pytest.raises(RoutingInvalid, match="larger"):
         decode_routing(encode_routing(blob.tobytes()), SHAPE, 3, max_bytes=blob.size - 1)
     with pytest.raises(RoutingInvalid, match="undecodable"):

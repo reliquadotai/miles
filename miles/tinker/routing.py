@@ -4,8 +4,9 @@ Canonical routing: uint8, C order, shape (rows, layers, top_k), experts sorted a
 rows = prompt length + completion length - 1. Transport: base64 of zlib level 6 of the canonical bytes. The same
 rules as the market's ``reliquary.moe.routing``.
 
-The sample registry keeps each sample's transport text; it is decoded only when a datum is built. A sample matched
-at datum offset ``start`` covers datum rows ``[start, start + rows)``; rows no sample covers stay ``NATURAL``.
+The sample registry keeps each sample's transport text. At submit a datum gets a ``PendingRouting`` (its matched
+samples' offsets and transport texts); the int32 rows are decoded when the batch's train data is built. A sample
+matched at datum offset ``start`` covers datum rows ``[start, start + rows)``; rows no sample covers stay ``NATURAL``.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import binascii
 import logging
 import zlib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -66,12 +67,10 @@ def decode_routing(text: str, shape: RoutingShape, rows: int, *, max_bytes: int)
     arr = np.frombuffer(data, dtype=np.uint8).reshape(rows, shape.layers, shape.top_k)
     if arr.size and arr.max() >= shape.experts:
         raise RoutingInvalid("expert id out of range")
-    if shape.top_k > 1:
-        step = arr[..., 1:].astype(np.int16) - arr[..., :-1]
-        if (step == 0).any():
-            raise RoutingInvalid("duplicate expert within a layer")
-        if (step < 0).any():
-            raise RoutingInvalid("experts not sorted within a layer")
+    # as the market: order within a (row, layer) is free, duplicates are not
+    arr = np.sort(arr, axis=-1)
+    if shape.top_k > 1 and (arr[..., 1:] == arr[..., :-1]).any():
+        raise RoutingInvalid("duplicate expert within a layer")
     return arr
 
 
@@ -90,6 +89,24 @@ def routing_rows_for(matches: Sequence[tuple[int, np.ndarray]], n_rows: int, sha
     return out
 
 
+@dataclass
+class PendingRouting:
+    """A datum's routing before dispatch: ``(start, rows, sample_id, text)`` per matched sample with routing."""
+
+    owner: "DatumRouting"
+    registry: object
+    n_rows: int
+    samples: list[tuple[int, int, str, str]] = field(default_factory=list)
+
+    def build(self) -> np.ndarray:
+        pairs = []
+        for start, rows, sample_id, text in self.samples:
+            routing = self.owner.decode(self.registry, sample_id, text, rows)
+            if routing is not None:
+                pairs.append((start, routing))
+        return routing_rows_for(pairs, self.n_rows, self.owner.shape)
+
+
 class DatumRouting:
     """The routing rows of a datum from its matched samples (``SampleRegistry`` keeps the transport text)."""
 
@@ -97,23 +114,30 @@ class DatumRouting:
         self.shape = shape
         self.max_bytes = max_bytes
 
-    def sample_routing(self, registry, match) -> np.ndarray | None:
-        text = registry.routing_text(match.sample_id)
-        if text is None:
-            return None
+    def decode(self, registry, sample_id: str, text: str, rows: int) -> np.ndarray | None:
         try:
-            return decode_routing(text, self.shape, match.rows, max_bytes=self.max_bytes)
+            return decode_routing(text, self.shape, rows, max_bytes=self.max_bytes)
         except RoutingInvalid as error:
-            # dropped from the registry, so one warning per sample
-            registry.drop_routing(match.sample_id)
-            logger.warning("sample %s: routing dropped, its rows take the router's own choice (%s)",
-                           match.sample_id, error)
+            # warned by whoever drops it from the registry: once per sample
+            if registry.routing_text(sample_id) is not None:
+                registry.drop_routing(sample_id)
+                logger.warning("sample %s: routing dropped, its rows take the router's own choice (%s)",
+                               sample_id, error)
             return None
 
-    def for_datum(self, registry, matches, n_rows: int) -> np.ndarray:
-        pairs = []
+    def pending(self, registry, matches, n_rows: int) -> PendingRouting:
+        """At submit: the matched samples' transport texts only; nothing is decoded."""
+        out = PendingRouting(self, registry, n_rows)
         for match in matches:
-            routing = self.sample_routing(registry, match)
-            if routing is not None:
-                pairs.append((match.start, routing))
-        return routing_rows_for(pairs, n_rows, self.shape)
+            text = registry.routing_text(match.sample_id)
+            if text is not None:
+                out.samples.append((match.start, match.rows, match.sample_id, text))
+        return out
+
+    def for_datum(self, registry, matches, n_rows: int) -> np.ndarray:
+        return self.pending(registry, matches, n_rows).build()
+
+
+def build_routing(value) -> np.ndarray:
+    """A datum's ``rollout_routed_experts`` as the trainer takes it."""
+    return value.build() if isinstance(value, PendingRouting) else value

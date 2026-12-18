@@ -14,7 +14,7 @@ from tests.fast.tinker.harness import FakeBackend, await_settled, created_model,
 from miles.tinker.core.sample_registry import SampleRegistry
 from miles.tinker.core.service import TinkerService
 from miles.tinker.market_sampler import MarketBackend
-from miles.tinker.routing import DatumRouting, RoutingShape, encode_routing
+from miles.tinker.routing import DatumRouting, PendingRouting, RoutingShape, encode_routing
 from miles.tinker.runtime import _build_train_data
 from miles.utils.replay_base import NATURAL
 
@@ -151,12 +151,36 @@ async def test_datums_carry_their_samples_routing(gateway, loss_fn, op):
     settled = await await_settled(service, "tenant", rid)
     assert settled.error is None, settled.error
     sent = service.backend.named(op)[0]["slot_datums"]
-    first, second = sent[0][1]["rollout_routed_experts"], sent[1][1]["rollout_routed_experts"]
+    assert all(isinstance(d["rollout_routed_experts"], PendingRouting) for _, d in sent), "decoded at dispatch"
+    train_data = _build_train_data(sent)
+    first, second = train_data["rollout_routed_experts"]
     assert first.shape == (5, 2, 2) and first.dtype == np.int32
     assert np.array_equal(first[:4], market.routings[1]) and (first[4:] == NATURAL).all()
     assert second.shape == (2, 2, 2) and (second == NATURAL).all()
-    train_data = _build_train_data(sent)
-    assert train_data["rollout_routed_experts"][0] is first
+
+
+async def test_a_queued_datum_holds_no_decoded_routing(tmp_path):
+    market = Market()
+    service = TinkerService(_backend(market, routing=True), make_config(tmp_path, verify_samples=True),
+                            routing=DatumRouting(SHAPE))
+    task = asyncio.create_task(service.run())
+    try:
+        request_id, _ = service.submit_sample("tenant", _payload())
+        await await_settled(service, "tenant", request_id)
+        model_id = await created_model(service)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    payload = fb_payload(model_id, 1, [_datum([1, 2, 7, 8, 3, 50])])
+    service.submit("tenant", "forward_backward", payload)  # queued: the dispatcher is stopped
+    assert not service.backend.named("forward_backward")
+    [datum] = payload["datums"]
+    pending = datum["rollout_routed_experts"]
+    assert isinstance(pending, PendingRouting) and not isinstance(pending, np.ndarray)
+    assert all(isinstance(text, str) for *_, text in pending.samples)
+    assert [(start, rows) for start, rows, *_ in pending.samples] == [(0, 4)]
+    assert np.array_equal(pending.build()[:4], market.routings[1])
 
 
 async def test_plain_base_datums_carry_no_routing(tmp_path):

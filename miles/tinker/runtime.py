@@ -32,6 +32,7 @@ from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.gate_ledger import record_step_verdicts
 from miles.tinker.core.gate_window import GateWindow, step_gate_metrics
 from miles.tinker.core.types import OwnershipError, UserInputError
+from miles.tinker.routing import build_routing
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME, list_checkpoint_files
 from miles.tinker.server.encoding import EXTRA_OUTPUTS
 from miles.utils import object_store
@@ -80,6 +81,13 @@ def _build_train_data(slot_datums: list) -> dict:
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
         if datum_key in datums[0]:
             train_data[batch_key] = [datum[datum_key] for datum in datums]
+    if "rollout_routed_experts" in train_data:
+        # decoded here, one batch at a time; DP fillers share their datum's
+        built = {}
+        train_data["rollout_routed_experts"] = [
+            built[id(v)] if id(v) in built else built.setdefault(id(v), build_routing(v))
+            for v in train_data["rollout_routed_experts"]
+        ]
     return train_data
 
 
