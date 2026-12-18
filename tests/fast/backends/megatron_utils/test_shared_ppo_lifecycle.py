@@ -613,6 +613,8 @@ def test_skip_actor_forward_only_consumes_preloaded_rollout_replay_during_traini
     )
     _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
     monkeypatch.setattr(actor_module, "all_replay_managers", [manager])
+    replay_data = importlib.import_module("miles.backends.training_utils.replay.data")
+    monkeypatch.setattr(replay_data, "all_replay_managers", [manager])
     worker._set_replay_stage.side_effect = lambda stage: setattr(manager, "stage", stage)
 
     expected_top_indices = torch.tensor([[1]], dtype=torch.int64)
@@ -623,7 +625,7 @@ def test_skip_actor_forward_only_consumes_preloaded_rollout_replay_during_traini
         kwargs["replay_list"][0].record(kwargs["rollout_data"].pop(data_key)[0])
 
     fill_replay_data = Mock(side_effect=preload_replay_data)
-    monkeypatch.setattr(actor_module, "fill_replay_data", fill_replay_data)
+    monkeypatch.setattr(replay_data, "fill_replay_data", fill_replay_data)
 
     def train_with_replay(*_args, **_kwargs):
         topk_fn = manager.get_topk_fn(

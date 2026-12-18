@@ -4,6 +4,7 @@ import torch
 
 from miles.backends.training_utils.data.context_parallel import slice_with_cp
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 
 
 class RegisterReplayListFunc(Protocol):
@@ -145,3 +146,30 @@ def fill_replay_data(
 
     for iterator in data_iterator:
         iterator.reset()
+
+
+def uses_rollout_replay(args, manager) -> bool:
+    return getattr(
+        args, f"use_rollout_{manager.name}_replay", False
+    )  # config-access-exempt: attribute selected at runtime from f'use_rollout_{m.name}_replay'
+
+
+def fill_rollout_replay_data(*, args, models, data_iterator, num_microbatches, rollout_data) -> None:
+    """Fill every replay manager that replays rollout data from ``rollout_data``."""
+    for m in all_replay_managers:
+        if uses_rollout_replay(args, m):
+            fill_replay_data(
+                args=args,
+                models=models,
+                data_iterator=data_iterator,
+                num_microbatches=num_microbatches,
+                rollout_data=rollout_data,
+                data_key=m.data_key,
+                replay_list=m.replays,
+                register_replay_list_func=m.register_replay_list_func,
+                if_sp_region=m.if_sp_region,
+                indices_are_token_positions=m.replay_indices_are_token_positions,
+                sequence_first=m is routing_replay_manager,
+                kept_in_train_dump=m.kept_in_train_dump,
+                routing_stats=m.stats_epsilon is not None,
+            )

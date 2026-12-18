@@ -1,0 +1,171 @@
+"""A LoRA work unit fills the rollout replay data and runs the pass at the replay stages -- no GPU, no Megatron."""
+
+import ast
+import importlib.util
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from miles.utils import replay_base
+
+_ROOT = Path(__file__).resolve().parents[5]
+
+
+def _stub(monkeypatch, name, **attributes):
+    module = ModuleType(name)
+    module.__dict__.update(attributes)
+    monkeypatch.setitem(sys.modules, name, module)
+
+
+def _load(monkeypatch, name, relative):
+    spec = importlib.util.spec_from_file_location(name, _ROOT / relative)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def unit(monkeypatch):
+    """lora/model.py over stubbed Megatron; records fill_replay_data calls and the stage each pass sees."""
+    for m in replay_base.all_replay_managers:
+        monkeypatch.setattr(m, "replays", [SimpleNamespace(clear=lambda: None)])
+        monkeypatch.setattr(m, "stage", "fallthrough")
+        monkeypatch.setattr(m, "enabled", False)
+        monkeypatch.setattr(m, "stats_epsilon", None)
+        monkeypatch.setattr(m, "register_replay_list_func", object())
+
+    events = []
+    group = SimpleNamespace(rank=0, size=1)
+    state = SimpleNamespace(tp=group, cp=group, is_pp_last_stage=True)
+    _stub(monkeypatch, "megatron.core.distributed", DistributedDataParallel=object)
+    _stub(monkeypatch, "miles.backends.training_utils.parallel", get_parallel_state=lambda: state)
+    _stub(monkeypatch, "miles.backends.training_utils.data.context_parallel", slice_with_cp=None)
+    _stub(monkeypatch, "miles.backends.megatron_utils.lora.bridge_adapter_slots", BridgeAdapterSlots=object)
+
+    @contextmanager
+    def accumulate_gradients(model):
+        yield
+
+    _stub(
+        monkeypatch,
+        "miles.backends.megatron_utils.lora.optimizer",
+        SlotOptimizer=object,
+        accumulate_gradients=accumulate_gradients,
+        step_slot_optimizers=None,
+    )
+
+    def run_forward_backward_pass(*args, forward_only=False, **kwargs):
+        events.append(("pass", forward_only, [m.stage for m in replay_base.all_replay_managers]))
+        return [{"per_datum": []}]
+
+    _stub(
+        monkeypatch,
+        "miles.backends.megatron_utils.model",
+        run_forward_backward_pass=run_forward_backward_pass,
+        setup_train_iteration_config=lambda *args, **kwargs: SimpleNamespace(),
+    )
+    iterator = SimpleNamespace(reset=lambda: None)
+    _stub(
+        monkeypatch,
+        "miles.backends.training_utils.data.rollout",
+        get_data_iterator=lambda args, model, rollout_data: ([iterator], [1]),
+    )
+    _stub(monkeypatch, "miles.backends.training_utils.metrics.log_utils", aggregate_train_losses=lambda *a: {})
+    _stub(
+        monkeypatch,
+        "miles.utils.dumper_utils",
+        DumperMegatronUtil=lambda *args, **kwargs: SimpleNamespace(finalize=lambda model: None),
+        DumperPhase=SimpleNamespace(FWD_BWD="fwd_bwd"),
+    )
+
+    replay_data = _load(
+        monkeypatch, "miles.backends.training_utils.replay.data", "miles/backends/training_utils/replay/data.py"
+    )
+    monkeypatch.setattr(replay_data, "fill_replay_data", lambda **kwargs: events.append(("fill", kwargs)))
+    model = _load(monkeypatch, "lora_model_under_test", "miles/backends/megatron_utils/lora/model.py")
+    return model, events
+
+
+def _args(**flags):
+    flags = {"use_rollout_routing_replay": False, "use_rollout_indexer_replay": False, **flags}
+    return SimpleNamespace(backend=SimpleNamespace(), **flags)
+
+
+def _run(model, args, forward_only=False):
+    rollout_data = {"tokens": [[1, 2, 3]], "rollout_routed_experts": [object()]}
+    return model.run_forward_backward(args, 0, [], None, rollout_data, forward_only=forward_only)
+
+
+def _check_routing_fill_then_pass(events, stage):
+    fills = [e for e in events if e[0] == "fill"]
+    assert [e[0] for e in events] == ["fill", "pass"], "filled once, before the pass"
+    kwargs = fills[0][1]
+    assert kwargs["data_key"] == "rollout_routed_experts"
+    assert kwargs["sequence_first"] is True
+    assert kwargs["replay_list"] is replay_base.routing_replay_manager.replays
+    assert kwargs["register_replay_list_func"] is replay_base.routing_replay_manager.register_replay_list_func
+    assert kwargs["routing_stats"] is True
+    assert events[1][2] == [stage] * len(replay_base.all_replay_managers)
+    assert all(m.stage == "fallthrough" for m in replay_base.all_replay_managers), "stage restored"
+
+
+def test_work_unit_fills_routing_replay(unit):
+    model, events = unit
+    replay_base.routing_replay_manager.stats_epsilon = 0.5
+    _run(model, _args(use_rollout_routing_replay=True))
+    _check_routing_fill_then_pass(events, "replay_backward")
+
+
+def test_forward_only_fills_routing_replay(unit):
+    model, events = unit
+    replay_base.routing_replay_manager.stats_epsilon = 0.5
+    _run(model, _args(use_rollout_routing_replay=True), forward_only=True)
+    _check_routing_fill_then_pass(events, "replay_forward")
+
+
+def test_work_unit_fills_each_rollout_replay_manager(unit):
+    model, events = unit
+    _run(model, _args(use_rollout_routing_replay=True, use_rollout_indexer_replay=True))
+    fills = [e[1] for e in events if e[0] == "fill"]
+    assert [(f["data_key"], f["sequence_first"], f["routing_stats"]) for f in fills] == [
+        ("rollout_routed_experts", True, False),
+        ("rollout_indexer_topk", False, False),
+    ]
+
+
+def test_work_unit_clears_the_replays_after_the_pass(unit):
+    model, events = unit
+    cleared = []
+    for m in replay_base.all_replay_managers:
+        m.enabled = True
+        m.replays = [SimpleNamespace(clear=lambda name=m.name: cleared.append(name))]
+    _run(model, _args(use_rollout_routing_replay=True))
+    assert cleared == [m.name for m in replay_base.all_replay_managers]
+
+
+def test_plain_work_unit_does_not_fill(unit):
+    model, events = unit
+    _run(model, _args())
+    assert events == [("pass", False, ["fallthrough"] * len(replay_base.all_replay_managers))]
+
+
+def test_replay_actor_registers_moe_list():
+    """MultiLoRATrainRayActor inherits init, which registers the MoE replay list on the routing manager."""
+    backends = _ROOT / "miles/backends/megatron_utils"
+    lora_actor = ast.parse((backends / "lora/actor.py").read_text())
+    (lora_cls,) = [n for n in lora_actor.body if isinstance(n, ast.ClassDef) and n.name == "MultiLoRATrainRayActor"]
+    assert [b.id for b in lora_cls.bases if isinstance(b, ast.Name)] == ["MegatronTrainRayActor"]
+    assert "init" not in {n.name for n in lora_cls.body if isinstance(n, ast.FunctionDef)}
+
+    actor = ast.parse((backends / "actor.py").read_text())
+    (actor_cls,) = [n for n in actor.body if isinstance(n, ast.ClassDef) and n.name == "MegatronTrainRayActor"]
+    (init,) = [n for n in actor_cls.body if isinstance(n, ast.FunctionDef) and n.name == "init"]
+    assigned = {
+        (ast.unparse(t), ast.unparse(n.value)) for n in ast.walk(init) if isinstance(n, ast.Assign) for t in n.targets
+    }
+    assert ("routing_replay_manager.register_replay_list_func", "register_replay_list_moe") in assigned
+    assert ("routing_replay_manager.stats_epsilon", "self.args.rollout_routing_stats_epsilon") in assigned

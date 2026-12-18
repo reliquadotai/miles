@@ -1,8 +1,8 @@
 """Multi-LoRA slot operations extending the shared Megatron model execution."""
 
 from argparse import Namespace
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 
 from megatron.core.distributed import DistributedDataParallel as DDP
 
@@ -12,8 +12,35 @@ from miles.backends.megatron_utils.model import run_forward_backward_pass, setup
 from miles.backends.training_utils.data.rollout import get_data_iterator
 from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.backends.training_utils.replay.data import fill_rollout_replay_data, uses_rollout_replay
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
+from miles.utils.replay_base import all_replay_managers
 from miles.utils.types import RolloutBatch
+
+
+@contextmanager
+def _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, forward_only: bool) -> Iterator[None]:
+    """Fill the rollout replays and hold the stage the full actor uses outside the train forward."""
+    if not any(uses_rollout_replay(args, m) for m in all_replay_managers):
+        yield
+        return
+    fill_rollout_replay_data(
+        args=args,
+        models=model,
+        data_iterator=data_iterator,
+        num_microbatches=num_microbatches,
+        rollout_data=rollout_data,
+    )
+    old_stages = [m.stage for m in all_replay_managers]
+    for m in all_replay_managers:
+        m.stage = "replay_forward" if forward_only else "replay_backward"
+    try:
+        yield
+    finally:
+        for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
+            m.stage = old_stage
+            if m.enabled:
+                m.clear_all()
 
 
 def run_forward_backward(
@@ -42,7 +69,10 @@ def run_forward_backward(
         config.finalize_model_grads_func = None
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
-    with nullcontext() if forward_only or defer_grad_sync else accumulate_gradients(model):
+    with (
+        _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, forward_only),
+        nullcontext() if forward_only or defer_grad_sync else accumulate_gradients(model),
+    ):
         losses_reduced = run_forward_backward_pass(
             args,
             dumper_phase_util,
