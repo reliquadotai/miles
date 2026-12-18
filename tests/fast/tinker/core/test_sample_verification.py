@@ -110,10 +110,10 @@ async def test_the_custom_loss_backward_is_marked_too(service):
     assert service.backend.named("forward_backward")[0]["slot_datums"][0][1]["draw_mask"] == [0, 1, 1, 1]
 
 
-async def test_a_forward_only_pass_is_never_marked(service):
+async def test_a_forward_only_pass_is_marked_too(service):
     await _sample(service)
     model_id = await created_model(service)
     d = {"tokens": [1, 2, 7, 8, 9], "target_tokens": [2, 7, 8, 9], "target_len": 4, "weights": [1.0] * 4}
     request_id = service.submit("tenant", "forward_only", fb_payload(model_id, 1, [d], "cross_entropy"))
     await await_settled(service, "tenant", request_id)
-    assert "draw_mask" not in service.backend.named("forward_only")[0]["slot_datums"][0][1]
+    assert service.backend.named("forward_only")[0]["slot_datums"][0][1]["draw_mask"] == [0, 1, 1, 1]
