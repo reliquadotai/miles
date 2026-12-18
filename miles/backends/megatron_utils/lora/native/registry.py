@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 
 from miles.backends.megatron_utils.lora.native.naming import DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
@@ -28,7 +29,8 @@ from miles.backends.megatron_utils.lora.native.spec.mlp import (
     SplitGateUpMLPSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.moe import GroupedExpertsSpec
-from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
+from miles.backends.megatron_utils.lora.native.spec.replicated_gdn import ReplicatedGDNSpec
+from miles.utils.lora.hf_lora_targets import QWEN4_LORA_TARGETS, resolve_hf_lora_targets
 from miles.utils.lora.utils import exports_hf_snapshots, matches_lora_target
 
 logger = logging.getLogger(__name__)
@@ -108,6 +110,19 @@ def _glm5_next_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _qwen4_arch_spec() -> LoRAArchSpec:
+    return LoRAArchSpec(
+        name="qwen4",
+        attention=HybridGQAGDNAttentionSpec(),
+        mlp=SplitGateUpMLPSpec(),
+        lm_head=None,
+        has_linear_attention_layers=True,
+        linear_attention=ReplicatedGDNSpec(),
+        # a vLLM qwen4 engine fails on an adapter anywhere else (mtp, indexer, router, experts, head)
+        served_modules=tuple(f"model.language_model.layers.*.{target}" for target in QWEN4_LORA_TARGETS),
+    )
+
+
 def _shared_outer_serving_targets(targets: list[str]) -> list[str]:
     """Shared-outer export stores the expert dimension in each tensor, not in its name."""
     return [target.replace(".experts.*.", ".experts.") for target in targets]
@@ -123,6 +138,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         HybridGQAGDNAttentionSpec(), has_linear_attention_layers=True, linear_attention=Qwen35GDNSpec()
     )
     inkling = _inkling_arch_spec()
+    qwen4 = _qwen4_arch_spec()
     return {
         "llama": gqa,
         "qwen2": gqa,
@@ -136,6 +152,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5,
         "qwen3_next": hybrid,
+        "qwen4_moe": qwen4,
+        "qwen4_moe_text": qwen4,
         "deepseek_v3": mla,
         "deepseek_v32": mla,
         # its converter names the output head `head`, which no adapter here has been validated on
@@ -203,6 +221,7 @@ def resolve_adapter_targets(
         return spec.fixed_targets.serving(hf_targets)
 
     selected = [module for module in hf_modules if any(matches_lora_target(module, t) for t in hf_targets)]
+    _check_served_modules(spec, selected or hf_targets)
     unattachable = [module for module in selected or hf_targets if not spec.attaches(module)]
     assert not unattachable, (
         f"native LoRA ({spec.name} spec) does not implement adapters for {unattachable[:8]}"
@@ -213,6 +232,17 @@ def resolve_adapter_targets(
     if spec.linear_attention is None:
         return hf_targets
     return spec.linear_attention.served_targets(selected or hf_targets, hf_targets)
+
+
+def _check_served_modules(spec: LoRAArchSpec, modules: list[str]) -> None:
+    if spec.served_modules is None:
+        return
+    unserved = [module for module in modules if not any(fnmatchcase(module, p) for p in spec.served_modules)]
+    if unserved:
+        raise ValueError(
+            f"native {spec.name} LoRA cannot serve adapters on {unserved[:8]}{' ...' if len(unserved) > 8 else ''}; "
+            f"select only {sorted(spec.served_modules)}"
+        )
 
 
 def validate_native_lora_args(args, hf_modules: list[str]) -> None:

@@ -147,6 +147,8 @@ class LoRAArchSpec:
     fixed_targets: FixedTargets | None = None
     # None names adapters after the raw-mode converter's HF weight names
     declared_naming: Any = None
+    # HF module patterns the serving engine takes adapters on; None takes whatever the spec attaches
+    served_modules: tuple[str, ...] | None = None
 
     def attaches(self, hf_module: str) -> bool:
         """Whether this spec implements an adapter for the HF module (``*`` stands for any layer)."""

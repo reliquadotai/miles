@@ -227,7 +227,19 @@ class TestRolloutOnlyAdapter:
         with pytest.raises(AssertionError, match="official Tinker tensor names"):
             self._validate(tmp_path)
 
-    def test_an_adapter_dir_with_no_plain_peft_form_is_refused_without_a_convert_save_remedy(self, tmp_path):
+    def test_an_adapter_dir_with_no_plain_peft_form_is_refused_without_a_convert_save_remedy(
+        self, tmp_path, monkeypatch
+    ):
+        # a family that splits its GDN in_proj into components
+        config = {
+            "model_type": "qwen3_5_text",
+            "layer_types": ["linear_attention"],
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 2,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 2,
+        }
+        monkeypatch.setattr(lora_arguments, "load_hf_config", lambda _: SimpleNamespace(to_dict=lambda: config))
         gdn = "model.layers.0.linear_attn"
         components = tuple(f"{gdn}.{leaf}" for leaf in ("in_proj_q", "in_proj_k", "in_proj_v"))
         write_parametrization(

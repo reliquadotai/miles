@@ -67,6 +67,10 @@ _GDN_NEXT = _prefix_paths("linear_attn", "in_proj_qkvz", "in_proj_ba", "out_proj
 _GDN_35 = _prefix_paths("linear_attn", "in_proj_qkv", "in_proj_z", "out_proj")
 # a fused adapter takes the GDN in_proj whole, so it adapts in_proj_b / in_proj_a with in_proj_qkv / in_proj_z
 _GDN_35_WHOLE_FUSED = _prefix_paths("linear_attn", "in_proj_b", "in_proj_a")
+# Qwen4 serves every GDN projection as its own module, so nothing is split into components
+_GDN_QWEN4 = _prefix_paths("linear_attn", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")
+# the only Qwen4 modules a vLLM qwen4 engine takes adapters on (below model.language_model.layers.*)
+QWEN4_LORA_TARGETS = (*_QKVO_ATTENTION, *_GDN_QWEN4, *_QWEN_SHARED_EXPERT)
 # GDN in_proj HF module -> the components a canonical adapter exports; official Tinker trains q / k / v / z apart
 GDN_IN_PROJ_COMPONENTS_BY_MODULE = {
     "in_proj_qkv": ("in_proj_q", "in_proj_k", "in_proj_v"),
@@ -254,6 +258,17 @@ def _qwen3_5_moe_targets(config):
     return _hybrid_attention_targets(config, _GDN_35), mlp
 
 
+def _qwen4_targets(config):
+    # transformers renames the checkpoint's full_attention layers indexed_attention
+    layer_types = set(config["layer_types"])
+    attention = _QKVO_ATTENTION if layer_types & {"full_attention", "indexed_attention"} else ()
+    if "linear_attention" in layer_types:
+        attention += _GDN_QWEN4
+    # routed experts, the router and the shared-expert gate stay frozen
+    mlp = _QWEN_SHARED_EXPERT if config["shared_expert_intermediate_size"] else ()
+    return attention, mlp
+
+
 def _inkling_targets(config):
     attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "r_proj", "o_proj")
     # Older Inkling configs encode leading dense layers instead of mlp_layer_types.
@@ -317,6 +332,9 @@ _HF_LORA_MODELS = {
         build_whole_fused_attention=_qwen3_5_whole_fused_attention,
         tinker_name_renames=_TINKER_RENAMES,
         component_rows_by_fused_module=_gdn_35_component_rows,
+    ),
+    "qwen4_moe": _HfLoraModelSpec(
+        _qwen4_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
     "gpt_oss": _HfLoraModelSpec(
         _gpt_oss_targets, tinker_name_renames=_GPT_OSS_TINKER_RENAMES, packed_expert_gate_up_layout="interleaved"
