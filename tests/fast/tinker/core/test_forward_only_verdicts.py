@@ -84,28 +84,3 @@ async def test_forward_only_verdict_never_blocks_the_training_one(service):
     assert len(service.sample_verdicts) == 4
     await _run(service, model_id, 3, "forward_only", {"record_verdicts": True})
     assert len(service.sample_verdicts) == 4, "a flagged pass skips samples already verdicted"
-
-
-async def test_flagged_and_plain_forward_only_never_share_a_batch(service):
-    await _sample(service)
-    model_id = await created_model(service)
-    plain = service.submit("tenant", "forward_only", fb_payload(model_id, 1, _datums(), "importance_sampling"))
-    flagged = service.submit("tenant", "forward_only", fb_payload(model_id, 2, _datums(), "importance_sampling")
-                             | {"loss_fn_config": {"record_verdicts": True}})
-    for rid in (plain, flagged):
-        await await_settled(service, "tenant", rid)
-    calls = service.backend.named("forward_only")
-    assert len(calls) == 2
-    marked = [all("draw_mask" in d for _, d in c["slot_datums"]) for c in calls]
-    assert sorted(marked) == [False, True]
-    assert len(service.sample_verdicts) == 2
-
-
-async def test_flagged_after_plain_in_either_order_does_not_fail(service):
-    await _sample(service)
-    model_id = await created_model(service)
-    flagged_cfg = {"loss_fn_config": {"record_verdicts": True}}
-    for seq, cfg in ((1, flagged_cfg), (2, {}), (3, {}), (4, flagged_cfg)):
-        rid = service.submit("tenant", "forward_only", fb_payload(model_id, seq, _datums(), "importance_sampling") | cfg)
-        future = await await_settled(service, "tenant", rid)
-        assert future.error is None

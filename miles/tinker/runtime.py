@@ -65,14 +65,6 @@ def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     return slot_datums + [(slot, filler)] * (dp_size - remainder)
 
 
-# a batch where only some datums carry draw marks: the others are unmarked (mask 0)
-_DRAW_DEFAULTS = {
-    "draw_keys": lambda d: [0] * d["target_len"],
-    "draw_mask": lambda d: [0] * d["target_len"],
-    "draw_temperature": lambda d: [1.0] * d["target_len"],
-}
-
-
 def _build_train_data(slot_datums: list) -> dict:
     """Miles response_lengths select label positions here, including prompt targets."""
     datums = [datum for _, datum in slot_datums]
@@ -87,11 +79,8 @@ def _build_train_data(slot_datums: list) -> dict:
         "dynamic_global_batch_size": len(datums),
     }
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
-        if any(datum_key in datum for datum in datums):
-            train_data[batch_key] = [
-                datum[datum_key] if datum_key in datum else _DRAW_DEFAULTS[datum_key](datum)
-                for datum in datums
-            ] if datum_key in _DRAW_DEFAULTS else [datum[datum_key] for datum in datums]
+        if datum_key in datums[0]:
+            train_data[batch_key] = [datum[datum_key] for datum in datums]
     if "rollout_routed_experts" in train_data:
         # decoded here, one batch at a time; DP fillers share their datum's
         built = {}
