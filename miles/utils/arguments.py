@@ -1109,6 +1109,12 @@ def _check_rollout_routing_replay_args(args) -> None:
         raise ValueError(f"{flag} needs --moe-router-pre-softmax off")
     if getattr(args, "pipeline_model_parallel_size", 1) > 1:  # config-access-exempt: megatron-only flag
         raise ValueError("routing stats need pipeline parallel 1")
+    if (getattr(args, "context_parallel_size", 1) or 1) > 1:  # config-access-exempt: megatron-only flag
+        raise ValueError("routing stats need context parallel 1")
+    sequence_parallel = getattr(args, "sequence_parallel", False)  # config-access-exempt: megatron-only flag
+    tensor_parallel = getattr(args, "tensor_model_parallel_size", 1) or 1  # config-access-exempt: megatron-only flag
+    if sequence_parallel and tensor_parallel > 1:
+        raise ValueError("routing stats need sequence parallel off (or tensor parallel 1)")
 
 
 def miles_validate_args(args):

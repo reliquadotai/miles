@@ -4585,6 +4585,23 @@ class TestRolloutRoutingReplayArgs:
         with pytest.raises(ValueError, match="routing stats need pipeline parallel 1"):
             self._check(rollout_routing_stats_epsilon=0.1, pipeline_model_parallel_size=2)
 
+    @pytest.mark.parametrize(
+        ("overrides", "match"),
+        [
+            ({"context_parallel_size": 2}, "routing stats need context parallel 1"),
+            ({"sequence_parallel": True, "tensor_model_parallel_size": 2}, "routing stats need sequence parallel off"),
+        ],
+        ids=["context_parallel", "sequence_parallel"],
+    )
+    def test_stats_refuse_context_or_sequence_parallel_at_boot(self, overrides, match):
+        with pytest.raises(ValueError, match=match):
+            self._check(rollout_routing_stats_epsilon=0.1, **overrides)
+        # without stats, replay alone runs under them
+        self._check(**overrides)
+
+    def test_stats_accept_sequence_parallel_at_tensor_parallel_1(self):
+        self._check(rollout_routing_stats_epsilon=0.1, sequence_parallel=True, tensor_model_parallel_size=1)
+
     def test_missing_megatron_attributes_take_defaults(self):
         from miles.utils.arguments import _check_rollout_routing_replay_args
 

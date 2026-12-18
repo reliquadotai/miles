@@ -67,8 +67,11 @@ def fill_replay_data(
     tp_size = parallel_state.tp.size
     qkv_format = args.qkv_format
     sp_slicing = args.train_backend == "megatron" and args.backend.sequence_parallel and if_sp_region
-    if routing_stats and (parallel_state.cp.size > 1 or (sp_slicing and tp_size > 1)):
+    # refused at boot too (_check_rollout_routing_replay_args)
+    if routing_stats and parallel_state.cp.size > 1:
         raise ValueError("routing stats need context parallel 1")
+    if routing_stats and sp_slicing and tp_size > 1:
+        raise ValueError("routing stats need sequence parallel off (or tensor parallel 1)")
 
     def pad_func(data, pad):
         _, num_layers, topk = data.shape

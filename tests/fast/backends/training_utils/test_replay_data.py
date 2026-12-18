@@ -268,9 +268,11 @@ def test_rollout_data_none_entry_becomes_natural():
 
 
 @pytest.mark.parametrize(
-    "cp_size,tp_size,sequence_parallel", [(2, 1, False), (1, 2, True)], ids=["context_parallel", "sequence_parallel"]
+    "cp_size,tp_size,sequence_parallel,match",
+    [(2, 1, False, "routing stats need context parallel 1"), (1, 2, True, "routing stats need sequence parallel off")],
+    ids=["context_parallel", "sequence_parallel"],
 )
-def test_routing_stats_refuse_context_or_sequence_parallel(monkeypatch, cp_size, tp_size, sequence_parallel):
+def test_routing_stats_refuse_context_or_sequence_parallel(monkeypatch, cp_size, tp_size, sequence_parallel, match):
     state = SimpleNamespace(cp=SimpleNamespace(size=cp_size, rank=0), tp=SimpleNamespace(size=tp_size, rank=0))
     monkeypatch.setattr(parallel, "_parallel_state", state)
     args = SimpleNamespace(
@@ -284,7 +286,7 @@ def test_routing_stats_refuse_context_or_sequence_parallel(monkeypatch, cp_size,
     batch = {"routes": [torch.zeros(2, 1, 1)], "tokens": [torch.arange(3)], "max_seq_lens": None}
     iterator = SimpleNamespace(reset=lambda: None, get_next=lambda keys: batch)
 
-    with pytest.raises(ValueError, match="routing stats need context parallel 1"):
+    with pytest.raises(ValueError, match=match):
         fill_replay_data(
             args=args,
             models=None,
