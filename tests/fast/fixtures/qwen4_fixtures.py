@@ -5,7 +5,6 @@ from pathlib import Path
 
 _DIR = Path(__file__).resolve().parent
 
-# a pretokenized n-gram table and its buffers are read from the HF safetensors, never mapped
 _UNMAPPED_HF_PREFIXES = ("mtp.", "model.visual.")
 
 
@@ -15,7 +14,8 @@ def load_qwen4_config() -> dict:
 
 def load_qwen4_hf_names() -> list[str]:
     """Every HF parameter name the text model loads (mtp and vision excluded)."""
-    names = [line.split()[0] for line in (_DIR / "qwen4_35b_a3b_weight_names.txt").read_text().splitlines() if line]
+    lines = (_DIR / "qwen4_35b_a3b_weight_names.txt").read_text().splitlines()
+    names = [line.split()[0] for line in lines if line and not line.startswith("#")]
     return [n for n in names if not n.startswith(_UNMAPPED_HF_PREFIXES)]
 
 

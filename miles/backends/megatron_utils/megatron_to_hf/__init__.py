@@ -72,6 +72,7 @@ def _convert_to_hf_core(args, model_name, name, param):
         or "qwen4_exp" in model_name
         or "qwen3.8_next" in model_name
         or "qwen4moe" in model_name
+        or "qwen4_moe" in model_name
     ):
         converted_named_tensors = convert_qwen3_8_next_to_hf(args, name, param)
     elif "qwen3_5" in model_name or "qwen3_6" in model_name:

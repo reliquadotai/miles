@@ -17,6 +17,7 @@ def model_args(nlayers: int = 40) -> str:
         "--apply-layernorm-1p "
         "--position-embedding-type rope "
         "--norm-epsilon 1e-6 "
+        # plain RoPE is right for text-only training: the config's mrope sections only matter with media
         "--rotary-percent 0.25 "
         "--swiglu "
         "--untie-embeddings-and-output-weights "

@@ -3,7 +3,6 @@ import re
 import sys
 from pathlib import Path
 
-
 from miles.utils.external_utils.model_args_utils import load_model_args
 from tests.fast.backends.megatron_utils.test_qwen3_5_mtp_bridge_mapping import (
     _reset_stubs_after_test,  # noqa: F401
@@ -52,9 +51,22 @@ def test_qwen4_model_args_follow_the_layer_count():
     assert _flags(load_model_args("qwen4-35B-A3B", nlayers=4))["--num-layers"] == "4"
 
 
+_REGISTERED: dict[str, list[str]] = {}
+
+
 def _load_qwen4_bridge():
     base = load_bridge_module()
     sys.modules["miles_plugins.mbridge.qwen3_5"] = base
+    _REGISTERED.clear()
+
+    def register_model(names):
+        def decorator(cls):
+            _REGISTERED[cls.__name__] = list(names)
+            return cls
+
+        return decorator
+
+    sys.modules["mbridge.core"].register_model = register_model
     _complete_mbridge_stub(sys.modules["mbridge.models"].Qwen2MoEBridge)
     path = _ROOT / "miles_plugins" / "mbridge" / "qwen3_8_next.py"
     spec = importlib.util.spec_from_file_location("test_qwen4_bridge_module", path)
@@ -64,7 +76,10 @@ def _load_qwen4_bridge():
 
 
 def _complete_mbridge_stub(stub: type) -> None:
-    """The dispatch mbridge's Qwen2MoEBridge does around the mapping tables."""
+    """Only mbridge's own dispatch (LLMBridge) is reimplemented here, as at ISEEKYAN/mbridge 89eb1088, the pin in docker/.
+
+    The mapping tables, the mlp lookup and the "other" fallback are the fork's code.
+    """
 
     def mapping_attention(self, name: str) -> list[str]:
         layer_number = name.split(".")[2]
@@ -76,7 +91,7 @@ def _complete_mbridge_stub(stub: type) -> None:
     def mapping_to_hf(self, name: str) -> list[str]:
         if name in self._DIRECT_MAPPING:
             return [self._DIRECT_MAPPING[name]]
-        if "self_attention" in name or "input_layernorm.weight" in name:
+        if ".self_attention." in name:
             return self._weight_name_mapping_attention(name)
         if "mlp" in name:
             return self._weight_name_mapping_mlp(name)
@@ -108,8 +123,8 @@ def test_qwen4_bridge_maps_every_non_mtp_weight():
 
 
 def test_qwen4_is_registered_under_its_hf_model_type():
-    source = (_ROOT / "miles_plugins" / "mbridge" / "qwen3_8_next.py").read_text()
-    decorator = re.search(r"@register_model\((\[.*?\])\)", source, re.S).group(1)
+    module = _load_qwen4_bridge()
 
-    assert '"qwen4_moe"' in decorator
-    assert '"qwen4_exp"' in decorator
+    names = _REGISTERED[module.Qwen38NextBridge.__name__]
+    assert "qwen4_moe" in names
+    assert "qwen4_exp" in names
