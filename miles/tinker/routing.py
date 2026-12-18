@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import logging
 import zlib
 from collections.abc import Sequence
@@ -23,7 +24,8 @@ from miles.utils.replay_base import NATURAL
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+# a safety cap over the exact size: 128k rows at 40 layers x top-8
+DEFAULT_MAX_BYTES = 128 * 1024 * 40 * 8
 
 
 class RoutingInvalid(ValueError):
@@ -91,17 +93,17 @@ def routing_rows_for(matches: Sequence[tuple[int, np.ndarray]], n_rows: int, sha
 
 @dataclass
 class PendingRouting:
-    """A datum's routing before dispatch: ``(start, rows, sample_id, text)`` per matched sample with routing."""
+    """A datum's routing before dispatch: ``(start, rows, sample_id, text, sha256)`` per matched sample with routing."""
 
     owner: "DatumRouting"
     registry: object
     n_rows: int
-    samples: list[tuple[int, int, str, str]] = field(default_factory=list)
+    samples: list[tuple[int, int, str, str, str | None]] = field(default_factory=list)
 
     def build(self) -> np.ndarray:
         pairs = []
-        for start, rows, sample_id, text in self.samples:
-            routing = self.owner.decode(self.registry, sample_id, text, rows)
+        for start, rows, sample_id, text, digest in self.samples:
+            routing = self.owner.decode(self.registry, sample_id, text, rows, digest)
             if routing is not None:
                 pairs.append((start, routing))
         return routing_rows_for(pairs, self.n_rows, self.owner.shape)
@@ -114,9 +116,13 @@ class DatumRouting:
         self.shape = shape
         self.max_bytes = max_bytes
 
-    def decode(self, registry, sample_id: str, text: str, rows: int) -> np.ndarray | None:
+    def decode(self, registry, sample_id: str, text: str, rows: int, digest: str | None = None) -> np.ndarray | None:
+        exact = rows * self.shape.layers * self.shape.top_k
         try:
-            return decode_routing(text, self.shape, rows, max_bytes=self.max_bytes)
+            routing = decode_routing(text, self.shape, rows, max_bytes=min(exact, self.max_bytes))
+            if digest is not None and hashlib.sha256(routing.tobytes()).hexdigest() != digest:
+                raise RoutingInvalid("routing does not match its routing_sha256")
+            return routing
         except RoutingInvalid as error:
             # warned by whoever drops it from the registry: once per sample
             if registry.routing_text(sample_id) is not None:
@@ -131,7 +137,8 @@ class DatumRouting:
         for match in matches:
             text = registry.routing_text(match.sample_id)
             if text is not None:
-                out.samples.append((match.start, match.rows, match.sample_id, text))
+                out.samples.append((match.start, match.rows, match.sample_id, text,
+                                    registry.routing_digest(match.sample_id)))
         return out
 
     def for_datum(self, registry, matches, n_rows: int) -> np.ndarray:

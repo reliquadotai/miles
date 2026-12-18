@@ -78,6 +78,7 @@ class MarketBackend:
                  sleep: Callable[[float], Awaitable] = asyncio.sleep, routing: bool = False) -> None:
         self._backend = backend
         self.routing = routing
+        self._warned_no_routing = False
         self.market_url = market_url.rstrip("/")
         self.public_url = public_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
@@ -163,6 +164,10 @@ class MarketBackend:
             if self.routing:
                 sequence["routing"] = seq.get("routing")
                 sequence["routing_sha256"] = seq.get("routing_sha256")
+                if sequence["routing"] is None and not self._warned_no_routing:
+                    self._warned_no_routing = True
+                    logger.warning("--tinker-routing is set but the market delivered a sequence without routing "
+                                   "(job %s): such samples take the router's own choice", job_id)
             sequences.append(sequence)
         return {"sequences": sequences}
 

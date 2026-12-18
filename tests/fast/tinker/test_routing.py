@@ -122,3 +122,28 @@ def test_a_sample_without_routing_leaves_its_rows_natural():
     _register(registry, [1, 2, 3], [4, 5], None)
     rows = _datum_rows(registry, [1, 2, 3, 4, 5])
     assert (rows == NATURAL).all()
+
+
+def test_a_long_sample_decodes_at_its_exact_size():
+    rows = 40_000
+    blob = (np.arange(8, dtype=np.uint8) * 32 + (np.arange(rows * 40) % 32).astype(np.uint8)[:, None])
+    blob = blob.reshape(rows, 40, 8)
+    assert blob.nbytes > 8 * 1024 * 1024
+    registry = SampleRegistry()
+    registry.register("t", "long", [1], [2], [9], routing=encode_routing(blob.tobytes()),
+                      routing_sha256=hashlib.sha256(blob.tobytes()).hexdigest())
+    decoded = DatumRouting(SHAPE).decode(registry, "long", registry.routing_text("long"), rows,
+                                         registry.routing_digest("long"))
+    assert decoded is not None and np.array_equal(decoded, blob)
+
+
+def test_a_routing_that_misses_its_sha256_is_dropped(caplog):
+    registry = SampleRegistry()
+    routing = _canonical(4, 5)
+    registry.register("t", "s0", [1, 2], [3, 4, 5], [1, 1, 1], routing=encode_routing(routing.tobytes()),
+                      routing_sha256="0" * 64)
+    with caplog.at_level("WARNING", logger="miles.tinker.routing"):
+        for _ in range(2):
+            assert (_datum_rows(registry, [1, 2, 3, 4, 5]) == NATURAL).all()
+    assert len(caplog.records) == 1 and "routing_sha256" in caplog.records[0].getMessage()
+    assert registry.routing_text("s0") is None

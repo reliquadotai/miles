@@ -197,3 +197,24 @@ async def test_plain_base_datums_carry_no_routing(tmp_path):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+class PlainMarket(Market):
+    """A market serving a plain base: it ignores the job's routing mode."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/tinker/jobs":
+            job = json.loads(request.content)
+            job.pop("routing", None)
+            self.jobs[job["job_id"]] = job
+            return httpx.Response(200, json={"ok": True})
+        return super().__call__(request)
+
+
+async def test_missing_routing_on_a_routing_base_warns_once_per_sampler(caplog):
+    backend = _backend(PlainMarket(), routing=True)
+    with caplog.at_level(logging.WARNING, logger="miles.tinker.market_sampler"):
+        for _ in range(2):
+            result = await backend.sample(_payload(), None, None)
+            assert all(s["routing"] is None for s in result["sequences"])
+    assert len([r for r in caplog.records if "without routing" in r.getMessage()]) == 1

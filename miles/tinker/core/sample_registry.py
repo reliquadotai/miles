@@ -140,6 +140,10 @@ class SampleRegistry:
         sample = self._samples.get(sample_id)
         return None if sample is None else sample.routing
 
+    def routing_digest(self, sample_id: str) -> str | None:
+        sample = self._samples.get(sample_id)
+        return None if sample is None else sample.routing_sha256
+
     def drop_routing(self, sample_id: str) -> None:
         sample = self._samples.get(sample_id)
         if sample is not None:

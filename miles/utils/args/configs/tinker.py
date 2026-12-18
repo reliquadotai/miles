@@ -43,8 +43,9 @@ class TinkerConfig(BaseConfig):
     ] = None
     tinker_routing_max_bytes: A[
         int,
-        Arg(help="Largest decoded routing of one sample, in bytes; a larger one is dropped"),
-    ] = 8 * 1024 * 1024
+        Arg(help="Safety cap on one sample's decoded routing, in bytes, over its exact size (rows x layers x top_k); "
+            "a larger one is dropped. Default: 128k rows at 40x8"),
+    ] = 128 * 1024 * 40 * 8
     tinker_routing_stats_epsilon: A[
         float | None,
         Arg(help="With --tinker-routing: passed to --rollout-routing-stats-epsilon"),
