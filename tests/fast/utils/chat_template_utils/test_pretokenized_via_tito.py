@@ -81,6 +81,19 @@ def test_via_tito_pass_on_registered_families(family, model_id):
     )
 
 
+def test_via_tito_pass_on_qwen4():
+    """Qwen4's chat template ships with its fast tokenizer under ``tokenizer-compat``."""
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat")
+    fixed_path, extra_kwargs = resolve_fixed_chat_template(TITOTokenizerType.QWEN4)
+    with open(fixed_path) as f:
+        tokenizer.chat_template = f.read()
+    results = run_all_checks_via_tito(
+        tokenizer, TITOTokenizerType.QWEN4, thinking="both", extra_template_kwargs=dict(extra_kwargs)
+    )
+    failures = [r for r in results if not r.passed]
+    assert results and not failures, "\n".join(f"  [{r.case_name}] {r.error}" for r in failures[:5])
+
+
 @pytest.mark.parametrize(
     "family,model_id",
     [

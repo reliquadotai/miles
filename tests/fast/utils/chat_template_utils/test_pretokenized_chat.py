@@ -308,6 +308,7 @@ _APPEND_ROLE_FAMILIES = [
     (TITOTokenizerType.QWEN36, None),
     (TITOTokenizerType.QWEN38_SMALL, None),
     (TITOTokenizerType.QWEN4_EXP, None),
+    (TITOTokenizerType.QWEN4, None),
     (TITOTokenizerType.QWENNEXT, None),
     (TITOTokenizerType.GLM47, "zai-org/GLM-4.7-Flash"),
     (TITOTokenizerType.GLM53, "zai-org/GLM-5.3"),

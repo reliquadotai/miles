@@ -4,8 +4,17 @@ from types import SimpleNamespace
 import pytest
 from huggingface_hub import hf_hub_download
 
-from miles.utils.flops_utils import KeyTerm, LayerFlops, ModelFlops, _total_keys, model_flops_from_hf_config
+from miles.utils.flops_utils import (
+    KeyTerm,
+    LayerFlops,
+    ModelFlops,
+    _attention_kind,
+    _AttrDict,
+    _total_keys,
+    model_flops_from_hf_config,
+)
 from miles.utils.hf_utils.config import load_hf_config
+from tests.fast.fixtures.qwen4_fixtures import load_qwen4_config
 
 
 def config(**fields):
@@ -423,6 +432,26 @@ def test_qwen3_8_next_full_attention_layers_are_sparse_when_the_config_has_an_in
         KeyTerm(4 * 24 * 256, cap=2048),
         KeyTerm(2 * 4 * 128, pool=4, indexer=True),
     )
+
+
+def test_flops_qwen4_uses_qsa():
+    text = _AttrDict(load_qwen4_config()["text_config"])
+    assert _attention_kind(text, 0) == "linear"
+    assert _attention_kind(text, 3) == "qwen_sparse"
+    flops = model_flops_from_hf_config(load_qwen4_config())
+    assert per_layer(flops, 3).key_terms == (
+        KeyTerm(4 * 16 * 256, cap=2048),
+        KeyTerm(2 * 4 * 128, pool=4, indexer=True),
+    )
+
+
+def test_qwen4_queries_are_gated_like_qwen4_exp():
+    config = load_qwen4_config()
+    exp = {**config, "text_config": {**config["text_config"], "model_type": "qwen4_exp_text"}}
+    ungated = {**config, "text_config": {**config["text_config"], "model_type": "qwen4_unknown_text"}}
+
+    assert model_flops_from_hf_config(config).per_token == model_flops_from_hf_config(exp).per_token
+    assert model_flops_from_hf_config(config).per_token > model_flops_from_hf_config(ungated).per_token
 
 
 def test_deepseek_v4_sizes_the_same_from_transformers_per_type_compress_rates():

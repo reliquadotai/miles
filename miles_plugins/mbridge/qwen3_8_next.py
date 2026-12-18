@@ -11,7 +11,7 @@ from mbridge.core import register_model
 from miles_plugins.mbridge.qwen3_5 import Qwen3_5Bridge
 
 
-@register_model(["qwen3.8_next", "qwen3_8_next", "qwen4_exp"])
+@register_model(["qwen3.8_next", "qwen3_8_next", "qwen4_exp", "qwen4_moe"])
 class Qwen38NextBridge(Qwen3_5Bridge):
     """Weight mapping + Megatron config for Qwen3.8-Next."""
 
