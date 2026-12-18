@@ -33,6 +33,22 @@ class TinkerConfig(BaseConfig):
             "verified when they come back in a training loss. Needs --tinker-public-url (miners fetch adapters there)"
         ),
     ] = None
+    tinker_routing: A[
+        str | None,
+        Arg(
+            help="Reliquary Tinker mode on a routing base: layers,top_k,experts of the base's routing; jobs ask the "
+            "market for each sample's routing and each datum carries it (enables --use-rollout-routing-replay). "
+            "Unset: a plain base"
+        ),
+    ] = None
+    tinker_routing_max_bytes: A[
+        int,
+        Arg(help="Largest decoded routing of one sample, in bytes; a larger one is dropped"),
+    ] = 8 * 1024 * 1024
+    tinker_routing_stats_epsilon: A[
+        float | None,
+        Arg(help="With --tinker-routing: passed to --rollout-routing-stats-epsilon"),
+    ] = None
     tinker_task_id: A[
         str | None,
         Arg(

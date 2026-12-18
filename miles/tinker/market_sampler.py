@@ -8,7 +8,9 @@
 * the job goes to the market (``POST /tinker/jobs``) and its result is long-polled (``GET .../result``);
 * each returned sequence carries the draw keys THIS gateway derives from the nonce (``draw_keys``), never the
   miner's, and who drew it (``draw_meta``): the service registers it, and the training forward that uses it verifies
-  it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay).
+  it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay);
+* on a routing base (``routing=True``) each job asks for ``routing: "upload"`` and each sequence keeps the market's
+  ``routing`` and ``routing_sha256``, registered with the sample.
 
 Not served through the market: prompt logprobs (no prefill path on the miners) and string stop sequences (the draw
 is over tokens: stop token ids only).
@@ -73,8 +75,9 @@ class MarketBackend:
                  http: httpx.AsyncClient | None = None, sample_timeout_s: float = SAMPLE_TIMEOUT_S,
                  draw_keys: Callable[[str, int, int], list[int]] = _draw_keys,
                  now: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable] = asyncio.sleep, routing: bool = False) -> None:
         self._backend = backend
+        self.routing = routing
         self.market_url = market_url.rstrip("/")
         self.public_url = public_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
@@ -122,6 +125,8 @@ class MarketBackend:
                "num_samples": int(payload.get("num_samples", 1)), "max_tokens": int(params["max_tokens"]),
                "temperature": temperature, "stop": list(stop or []), "adapter": self._adapter(lora_path),
                "nonce": nonce}
+        if self.routing:
+            job["routing"] = "upload"
         deadline = self._now() + self.sample_timeout_s
         jobs = f"{self.market_url}/tinker/jobs"
         try:
@@ -151,10 +156,14 @@ class MarketBackend:
         sequences = []
         for index, seq in enumerate(result["sequences"]):
             tokens = list(seq["tokens"])
-            sequences.append({"tokens": tokens, "logprobs": list(seq["logprobs"]),
-                              "stop_reason": seq["stop_reason"],
-                              "draw_keys": self._draw_keys(nonce, index, len(tokens)),
-                              "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}})
+            sequence = {"tokens": tokens, "logprobs": list(seq["logprobs"]),
+                        "stop_reason": seq["stop_reason"],
+                        "draw_keys": self._draw_keys(nonce, index, len(tokens)),
+                        "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}}
+            if self.routing:
+                sequence["routing"] = seq.get("routing")
+                sequence["routing_sha256"] = seq.get("routing_sha256")
+            sequences.append(sequence)
         return {"sequences": sequences}
 
     async def _call(self, method: str, url: str, deadline: float, **kw) -> httpx.Response:

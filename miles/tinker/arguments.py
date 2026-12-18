@@ -1,9 +1,23 @@
+from miles.tinker.routing import parse_routing_shape
 from miles.utils.lora.hf_lora_targets import LORA_TARGET_GROUPS, parse_lora_targets
+
+
+def configure_tinker_routing(args):
+    routing = getattr(args, "tinker_routing", None)
+    epsilon = getattr(args, "tinker_routing_stats_epsilon", None)
+    if routing is None:
+        assert epsilon is None, "--tinker-routing-stats-epsilon needs --tinker-routing"
+        return
+    parse_routing_shape(routing)
+    assert getattr(args, "tinker_routing_max_bytes", 1) > 0, "--tinker-routing-max-bytes must be positive"
+    args.use_rollout_routing_replay = True
+    args.rollout_routing_stats_epsilon = epsilon
 
 
 def configure_tinker_args(args):
     assert args.train_backend == "megatron", "Tinker requires the Megatron backend"
     assert args.exclude_modules is None, "Tinker selects complete training groups; --exclude-modules is not supported"
+    configure_tinker_routing(args)
     if getattr(args, "tinker_full_training", False):
         # trainer flags live on args or, after the args refactor, on args.backend
         def flag(name):

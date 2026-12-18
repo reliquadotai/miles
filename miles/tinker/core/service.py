@@ -96,8 +96,12 @@ class TinkerService:
         config: GatewayConfig,
         mirror: CheckpointMirror | None = None,
         restore: Callable[[str, str], Awaitable[bool]] | None = None,
+        routing=None,
     ) -> None:
         self.backend = backend
+        # Tinker mode on a routing base: builds each datum's routing rows from its matched samples
+        # (miles.tinker.routing.DatumRouting); None on a plain base
+        self.routing = routing
         self.config = config
         # Tinker mode: named saves are acknowledged once in the market's bucket; None keeps them on this disk only
         self.mirror = mirror
@@ -412,6 +416,8 @@ class TinkerService:
                 validation_error = str(error)
         if validation_error is None and op == CommandOp.FORWARD_BACKWARD:
             self._mark_drawn_positions(tenant, payload)
+        if validation_error is None and op.is_batch():
+            self._attach_routing(tenant, payload)
         model_queue.submit(
             Command(
                 model_id=model_id,
@@ -437,6 +443,18 @@ class TinkerService:
             datum["draw_keys"], datum["draw_mask"] = drawn.keys, drawn.mask
             datum["draw_temperature"] = drawn.temperature
             datum["sample_matches"] = drawn.matches
+
+    def _attach_routing(self, tenant: str, payload: dict) -> None:
+        """Routing base: every datum of a batch command gets ``rollout_routed_experts`` (``len(tokens) - 1`` rows),
+        outside its loss inputs; rows no matched sample covers take the router's own choice."""
+        if self.routing is None or self.samples is None:
+            return
+        for datum in payload["datums"]:
+            tokens = datum["tokens"]
+            matches = datum.get("sample_matches")
+            if matches is None:
+                matches = self.samples.match(tenant, tokens)
+            datum["rollout_routed_experts"] = self.routing.for_datum(self.samples, matches, len(tokens) - 1)
 
     def _record_sample_verdicts(self, refs, outputs) -> None:
         """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""
@@ -1240,12 +1258,14 @@ class TinkerService:
     def _register_sample(self, tenant: str | None, sequence_id: str, payload: dict, sequence: dict) -> None:
         """A sequence the sampler drew under the forced draw (it returns one ``draw_keys`` entry per token)."""
         keys = sequence.pop("draw_keys", None)
+        routing, routing_sha256 = sequence.pop("routing", None), sequence.pop("routing_sha256", None)
         if self.samples is None or keys is None or tenant is None:
             return
         temperature = (payload.get("sampling_params") or {}).get("temperature")
         self.samples.register(tenant, sequence_id, payload["prompt_tokens"], sequence["tokens"], keys,
                               sequence.pop("draw_meta", None),
-                              temperature=1.0 if temperature is None else float(temperature))
+                              temperature=1.0 if temperature is None else float(temperature),
+                              routing=routing, routing_sha256=routing_sha256)
 
     def cancel(self, tenant: str, request_id: str) -> None:
         """Cancel an in-flight sampling future; training commands have no

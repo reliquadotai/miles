@@ -47,3 +47,25 @@ class TestTinkerCheckpointOwnership:
     def test_checkpoint_root_is_required(self) -> None:
         with pytest.raises(AssertionError, match="--tinker-checkpoint-root"):
             validate_tinker_args(_tinker_args(tinker_checkpoint_root=None))
+
+
+class TestTinkerRouting:
+    def test_routing_base_enables_rollout_routing_replay(self) -> None:
+        args = _tinker_args(tinker_routing="40,8,256", tinker_routing_stats_epsilon=0.5,
+                            use_rollout_routing_replay=False, rollout_routing_stats_epsilon=None)
+        configure_tinker_args(args)
+        assert args.use_rollout_routing_replay is True
+        assert args.rollout_routing_stats_epsilon == 0.5
+
+    def test_plain_base_changes_nothing(self) -> None:
+        args = _tinker_args(tinker_routing=None, use_rollout_routing_replay=False)
+        configure_tinker_args(args)
+        assert args.use_rollout_routing_replay is False
+
+    def test_stats_epsilon_needs_a_routing_base(self) -> None:
+        with pytest.raises(AssertionError, match="--tinker-routing"):
+            configure_tinker_args(_tinker_args(tinker_routing=None, tinker_routing_stats_epsilon=0.5))
+
+    def test_bad_routing_shape_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="--tinker-routing"):
+            configure_tinker_args(_tinker_args(tinker_routing="40,8"))

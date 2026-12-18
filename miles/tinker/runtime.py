@@ -49,6 +49,8 @@ DATUM_TO_BATCH_KEYS = {
     "draw_mask": "draw_mask",
     "draw_temperature": "draw_temperature",
     "sequence_ratio_mask": "sequence_ratio_mask",
+    # int32 (len(tokens) - 1, layers, top_k), routing base only; not a loss input
+    "rollout_routed_experts": "rollout_routed_experts",
 }
 
 

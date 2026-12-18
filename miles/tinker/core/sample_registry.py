@@ -13,6 +13,9 @@ A matched span becomes drawn positions for the verification (``draw_mask`` 1, ``
 the datum (prompt, observations, tokens the customer edited or brought) is trained as given and never paid. A hit is
 confirmed on the exact prompt tokens (a second, independent hash), so a rolling-hash collision cannot pair a datum
 with another prompt's sample. Entries expire after ``ttl_s`` and each tenant keeps at most ``max_per_tenant``.
+
+On a routing base a sample also keeps its routing as the market's transport text (compressed); it is decoded when a
+datum is built (``miles.tinker.routing``).
 """
 from __future__ import annotations
 
@@ -50,6 +53,9 @@ class Sample:
     # who drew it and for which weights, for verdicts and pay
     meta: dict = field(default_factory=dict)
     created: float = 0.0
+    # routing base: the transport text and its sha256; None when the sample has none
+    routing: str | None = None
+    routing_sha256: str | None = None
 
 
 @dataclass
@@ -59,6 +65,9 @@ class Match:
     target_start: int
     length: int
     meta: dict
+    # datum offset of the sample's first prompt token; the sample covers datum rows [start, start + rows)
+    start: int = 0
+    rows: int = 0
 
 
 @dataclass
@@ -87,7 +96,8 @@ class SampleRegistry:
         return len(self._samples)
 
     def register(self, tenant: str, sample_id: str, prompt: Sequence[int], completion: Sequence[int],
-                 draw_keys: Sequence[int], meta: dict | None = None, *, temperature: float = 1.0) -> None:
+                 draw_keys: Sequence[int], meta: dict | None = None, *, temperature: float = 1.0,
+                 routing: str | None = None, routing_sha256: str | None = None) -> None:
         if len(draw_keys) != len(completion):
             raise ValueError("one draw key per completion token")
         if not completion:
@@ -96,7 +106,8 @@ class SampleRegistry:
         self._expire(tenant, now)
         key = (len(prompt), prefix_hashes(prompt)[-1])
         sample = Sample(sample_id, _exact(prompt), tuple(int(t) for t in completion),
-                        tuple(int(k) for k in draw_keys), float(temperature), dict(meta or {}), now)
+                        tuple(int(k) for k in draw_keys), float(temperature), dict(meta or {}), now,
+                        routing, routing_sha256)
         self._index.setdefault(tenant, {}).setdefault(key, []).append(sample)
         self._order.setdefault(tenant, OrderedDict())[sample_id] = key
         self._samples[sample_id] = sample
@@ -125,6 +136,15 @@ class SampleRegistry:
             self._samples.pop(sample_id, None)
         self._index.pop(tenant, None)
 
+    def routing_text(self, sample_id: str) -> str | None:
+        sample = self._samples.get(sample_id)
+        return None if sample is None else sample.routing
+
+    def drop_routing(self, sample_id: str) -> None:
+        sample = self._samples.get(sample_id)
+        if sample is not None:
+            sample.routing = sample.routing_sha256 = None
+
     def match(self, tenant: str, tokens: Sequence[int]) -> list[Match]:
         """The registered samples inside ``tokens`` (the datum's full sequence: model input + last target)."""
         index = self._index.get(tenant)
@@ -146,7 +166,9 @@ class SampleRegistry:
                 exact = exact if exact is not None else _exact(tokens[:n])
                 if exact != sample.prompt_exact:
                     continue
-                found.append(Match(sample.sample_id, n - 1, len(sample.completion), sample.meta))
+                # the registered prompt is the datum's prefix tokens[:n]: the sample starts at 0
+                found.append(Match(sample.sample_id, n - 1, len(sample.completion), sample.meta,
+                                   start=0, rows=n + len(sample.completion) - 1))
                 taken_until = end
                 break
         return found
