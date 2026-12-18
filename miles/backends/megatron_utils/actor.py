@@ -215,6 +215,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.args, f"use_{m.name}_replay", False
                 )  # config-access-exempt: attribute selected at runtime from f'use_{m.name}_replay'
                 m.enable_check_replay_result = m.enabled and self.args.ci_test
+            routing_replay_manager.stats_epsilon = self.args.rollout_routing_stats_epsilon
 
         checkpointing_context = None
         if recv_ckpt_src_rank is not None:
@@ -785,6 +786,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     indices_are_token_positions=m.replay_indices_are_token_positions,
                     sequence_first=m is routing_replay_manager,
                     kept_in_train_dump=m.kept_in_train_dump,
+                    routing_stats=m.stats_epsilon is not None,
                 )
 
         with inverse_timer("train_wait"), timer("train"):

@@ -1,12 +1,27 @@
 import logging
 import os
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from miles.platforms import current_platform
 
 logger = logging.getLogger(__name__)
+
+# Expert id for a row that takes the router's own top-k; -1 marks padding rows.
+NATURAL = -2
+
+
+def fill_natural_rows(entries: list, row_counts: list[int]) -> list:
+    """Replace each None entry with all-NATURAL rows shaped like the first present entry."""
+    like = next((entry for entry in entries if entry is not None), None)
+    if like is None:
+        return entries
+    return [
+        entry if entry is not None else np.full((rows, *like.shape[1:]), NATURAL, dtype=like.dtype)
+        for entry, rows in zip(entries, row_counts, strict=True)
+    ]
 
 
 def _get_rank():
@@ -76,6 +91,9 @@ class BaseReplayManager:
         self.enabled = False
         self.stage = "fallthrough"
         self.register_replay_list_func = None
+        # set: per-token count of layers whose replayed row has inv > stats_epsilon
+        self.stats_epsilon: float | None = None
+        self.stats_buffer: torch.Tensor | None = None
 
     def create_replay(self, stream_idx: int | None = None) -> Replay:
         replay = Replay(stream_idx=stream_idx)
@@ -139,10 +157,36 @@ class BaseReplayManager:
                 return result
             if manager.enable_check_replay_result:
                 manager.check_replay_result(old_topk_fn, scores, topk, top_indices, *args, **kwargs)
+            if manager.stats_epsilon is not None and manager.stage == "replay_forward":
+                manager.accumulate_stats(scores, top_indices)
+            own = old_topk_fn(scores, topk, *args, **kwargs)
+            own = own[1] if isinstance(own, tuple) else own
+            natural = (top_indices[:, :1] == NATURAL).expand_as(top_indices)
             top_indices = manager.fill_replay_padding(top_indices, scores.shape[1])
+            top_indices = torch.where(natural, own.to(top_indices.dtype), top_indices)
             return (scores.gather(1, top_indices), top_indices) if return_probs else top_indices
 
         return new_topk_fn
+
+    def accumulate_stats(self, scores, top_indices):
+        """Add, per row, 1 when the row is replayed and the best unclaimed score exceeds the
+        lowest claimed score by more than stats_epsilon. Rows are the forward's token positions."""
+        n_tokens, num_experts = scores.shape
+        first_layer = bool(self.replays) and self.current is self.replays[0]
+        if first_layer or self.stats_buffer is None or self.stats_buffer.shape[0] != n_tokens:
+            self.stats_buffer = torch.zeros(n_tokens, dtype=torch.int32, device=scores.device)
+        logits = scores.detach().float()
+        claimed = top_indices >= 0
+        replayed = claimed[:, 0]
+        # unclaimed slots point at an extra column that is dropped
+        idx = torch.where(claimed, top_indices, num_experts).long()
+        mask = torch.zeros(n_tokens, num_experts + 1, dtype=torch.bool, device=scores.device)
+        mask.scatter_(1, idx, True)
+        best_unclaimed = logits.masked_fill(mask[:, :num_experts], float("-inf")).max(dim=1).values
+        lowest_claimed = (
+            logits.gather(1, idx.clamp_max(num_experts - 1)).masked_fill(~claimed, float("inf")).min(dim=1).values
+        )
+        self.stats_buffer += (replayed & (best_unclaimed - lowest_claimed > self.stats_epsilon)).to(torch.int32)
 
     def register_to_module(self, module, attr_name: str, stream_idx: int | None = None) -> Replay | None:
         if not self.enabled:
@@ -177,7 +221,7 @@ class BaseReplayManager:
         orig_flat = orig_top_indices.view(-1, orig_top_indices.shape[-1])  # [n_tokens, topk]
         replay_flat = top_indices.view(-1, top_indices.shape[-1])
         valid_orig = orig_flat != -1
-        valid_replay = replay_flat != -1
+        valid_replay = replay_flat >= 0  # -1 padding and NATURAL rows are not compared
 
         # token-wise set overlap via a membership mask, avoiding the O(n*topk^2)
         # all-pairs tensor; -1 padding is routed to a sentinel column

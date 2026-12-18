@@ -1896,6 +1896,10 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    if args.rollout_routing_stats_epsilon is not None:
+        assert (
+            args.use_rollout_routing_replay and args.train_backend == "megatron"
+        ), "--rollout-routing-stats-epsilon needs --use-rollout-routing-replay on the megatron backend"
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)

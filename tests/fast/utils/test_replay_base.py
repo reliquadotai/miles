@@ -182,3 +182,125 @@ def test_staged_ids_compile_once_under_activation_checkpointing(monkeypatch):
 
     assert counter.frame_count == 1, f"{counter.frame_count} compiles for {len(ids)} microbatches"
     assert [replay.backward_index for replay in replays] == [0, 0, 0]
+
+
+def _routing_manager_with_layers(*layer_rows, stats_epsilon=None):
+    manager = RoutingReplayManager()
+    manager.enabled = True
+    manager.stage = "replay_forward"
+    manager.stats_epsilon = stats_epsilon
+    replays = []
+    for rows in layer_rows:
+        replay = manager.create_replay()
+        replay.staged_forward_ids = torch.tensor(rows, dtype=torch.int32)
+        replays.append(replay)
+    return manager, replays
+
+
+def _router_scores():
+    torch.manual_seed(0)
+    return torch.randn(4, 16)
+
+
+def _probs_topk(scores, topk):
+    return torch.topk(scores, topk, dim=1)
+
+
+NATURAL = replay_base.NATURAL
+
+
+def test_unmatched_rows_use_router_choice():
+    scores = _router_scores()
+    rows = [[3, 5], [NATURAL, NATURAL], [1, 2], [NATURAL, NATURAL]]
+    manager, (replay,) = _routing_manager_with_layers(rows)
+    manager.set_current(replay)
+
+    probs, indices = manager.get_topk_fn(_probs_topk, return_probs=True)(scores, 2)
+
+    own = scores.topk(2, dim=1).indices
+    assert indices.dtype == torch.int32
+    torch.testing.assert_close(indices[0], torch.tensor([3, 5], dtype=torch.int32))
+    torch.testing.assert_close(indices[2], torch.tensor([1, 2], dtype=torch.int32))
+    torch.testing.assert_close(indices[1], own[1].to(torch.int32))
+    torch.testing.assert_close(indices[3], own[3].to(torch.int32))
+    torch.testing.assert_close(probs, scores.gather(1, indices.long()))
+
+
+def test_rows_without_natural_are_unchanged():
+    scores = _router_scores()
+    rows = torch.tensor([[3, 5], [0, 1], [1, 2], [15, 4]], dtype=torch.int32)
+    manager, (replay,) = _routing_manager_with_layers(rows.tolist())
+    manager.set_current(replay)
+
+    probs, indices = manager.get_topk_fn(_probs_topk, return_probs=True)(scores, 2)
+
+    assert indices.dtype == torch.int32
+    assert torch.equal(indices, rows)
+    assert torch.equal(probs, scores.gather(1, rows))
+
+
+def _stats_scores():
+    # row 0: claims 3 (1.2) and 5 (0.7); unclaimed best is 0 (1.0) -> inv 0.3
+    # row 2: claims 1 and 2, the true top-2 -> inv < 0
+    scores = torch.zeros(4, 16)
+    scores[0, 0], scores[0, 3], scores[0, 5] = 1.0, 1.2, 0.7
+    scores[1, 9] = 5.0
+    scores[2, 1], scores[2, 2] = 2.0, 1.5
+    scores[3, 7] = 5.0
+    return scores
+
+
+def test_stats_count_inv_over_epsilon():
+    scores = _stats_scores()
+    rows = [[3, 5], [NATURAL, NATURAL], [1, 2], [NATURAL, NATURAL]]
+    manager, replays = _routing_manager_with_layers(rows, rows, stats_epsilon=0.1)
+    topk_fn = manager.get_topk_fn(_probs_topk, return_probs=True)
+
+    manager.set_current(replays[0])
+    topk_fn(scores, 2)
+    torch.testing.assert_close(manager.stats_buffer, torch.tensor([1, 0, 0, 0], dtype=torch.int32))
+    manager.set_current(replays[1])
+    topk_fn(scores, 2)
+    torch.testing.assert_close(manager.stats_buffer, torch.tensor([2, 0, 0, 0], dtype=torch.int32))
+
+    # the first layer of the next forward starts a new count
+    manager.set_current(replays[0])
+    topk_fn(scores, 2)
+    torch.testing.assert_close(manager.stats_buffer, torch.tensor([1, 0, 0, 0], dtype=torch.int32))
+
+
+def test_stats_epsilon_above_inv_counts_zero():
+    scores = _stats_scores()
+    manager, (replay,) = _routing_manager_with_layers([[3, 5], [9, 0], [1, 2], [0, 1]], stats_epsilon=0.5)
+    manager.set_current(replay)
+    manager.get_topk_fn(_probs_topk, return_probs=True)(scores, 2)
+    torch.testing.assert_close(manager.stats_buffer, torch.tensor([0, 0, 0, 1], dtype=torch.int32))
+
+
+def test_stats_off_leaves_no_buffer():
+    manager, (replay,) = _routing_manager_with_layers([[3, 5], [0, 1], [1, 2], [7, 0]])
+    manager.set_current(replay)
+    manager.get_topk_fn(_probs_topk, return_probs=True)(_stats_scores(), 2)
+    assert manager.stats_buffer is None
+
+
+def test_padding_rows_unchanged():
+    scores = _stats_scores()
+    rows = [[-1, -1], [NATURAL, NATURAL], [1, 2], [7, -1]]
+    manager, (replay,) = _routing_manager_with_layers(rows, stats_epsilon=0.1)
+    manager.set_current(replay)
+
+    indices = manager.get_topk_fn(_topk, return_probs=False)(scores, 2)
+
+    torch.testing.assert_close(indices[0], torch.tensor([0, 1], dtype=torch.int32))
+    torch.testing.assert_close(indices[2], torch.tensor([1, 2], dtype=torch.int32))
+    torch.testing.assert_close(indices[3], torch.tensor([7, -1], dtype=torch.int32))
+    # padding and NATURAL rows count 0; a partly padded row compares only its claimed experts
+    torch.testing.assert_close(manager.stats_buffer, torch.tensor([0, 0, 0, 0], dtype=torch.int32))
+
+
+def test_replay_check_ignores_natural_rows():
+    manager = RoutingReplayManager()
+    orig = torch.tensor([[0, 1], [2, 3]])
+    replayed = torch.tensor([[0, 1], [NATURAL, NATURAL]], dtype=torch.int32)
+    manager.check_replay_indices(orig, replayed)

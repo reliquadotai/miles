@@ -41,6 +41,7 @@ def fill_replay_data(
     indices_are_token_positions=False,
     sequence_first=False,
     kept_in_train_dump=False,
+    routing_stats=False,
 ):
     """Load rollout replay tensors into module replay queues.
 
@@ -64,6 +65,9 @@ def fill_replay_data(
     tp_rank = parallel_state.tp.rank
     tp_size = parallel_state.tp.size
     qkv_format = args.qkv_format
+    sp_slicing = args.train_backend == "megatron" and args.backend.sequence_parallel and if_sp_region
+    if routing_stats and (parallel_state.cp.size > 1 or (sp_slicing and tp_size > 1)):
+        raise ValueError("routing stats need context parallel 1")
 
     def pad_func(data, pad):
         _, num_layers, topk = data.shape
@@ -127,7 +131,7 @@ def fill_replay_data(
                     replay_data = pad_func(replay_data, pad)
 
         # sequence_parallel is Megatron-only; FSDP has tp_size == 1 so the slice is a no-op there.
-        if args.train_backend == "megatron" and args.backend.sequence_parallel and if_sp_region:
+        if sp_slicing:
             seqlen = replay_data.size(0)
             assert seqlen % tp_size == 0
             start, end = seqlen // tp_size * tp_rank, seqlen // tp_size * (tp_rank + 1)

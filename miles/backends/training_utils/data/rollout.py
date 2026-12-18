@@ -26,6 +26,7 @@ from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.ray_utils import Box
+from miles.utils.replay_base import fill_natural_rows
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.types import RolloutBatch
 
@@ -165,7 +166,9 @@ def prepare_rollout_data(
                 )
             ]
     if "rollout_routed_experts" in rollout_data:
-        rollout_data["rollout_routed_experts"] = [torch.from_numpy(r) for r in rollout_data["rollout_routed_experts"]]
+        rows = [len(t) - 1 for t in rollout_data["tokens"]]
+        routed = fill_natural_rows(rollout_data["rollout_routed_experts"], rows)
+        rollout_data["rollout_routed_experts"] = [torch.from_numpy(r) for r in routed]
     if "rollout_indexer_topk" in rollout_data:
         rollout_data["rollout_indexer_topk"] = [torch.from_numpy(r) for r in rollout_data["rollout_indexer_topk"]]
     return rollout_data
