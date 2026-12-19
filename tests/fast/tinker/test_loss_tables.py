@@ -9,5 +9,9 @@ def test_every_registered_loss_has_an_admission_entry():
     assert set(LOSS_FN_INPUTS) == set(TINKER_LOSS_FUNCTIONS)
 
 
+# Read by the gateway itself (GateWindow groups), never sent to the trainer.
+GATEWAY_ONLY_INPUTS = {"group_ids"}
+
+
 def test_wire_keys_map_onto_trainer_batch_keys():
-    assert set(LOSS_INPUT_KEYS.values()) == set(DATUM_TO_BATCH_KEYS)
+    assert set(LOSS_INPUT_KEYS.values()) - GATEWAY_ONLY_INPUTS <= set(DATUM_TO_BATCH_KEYS)

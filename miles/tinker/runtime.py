@@ -55,6 +55,13 @@ DATUM_TO_BATCH_KEYS = {
 }
 
 
+
+def _judge_groups():
+    """The reliquary_gate group judge, imported on first use (it needs the reliquary package)."""
+    from miles.backends.training_utils.loss.hub.reliquary_gate import judge_groups
+
+    return judge_groups
+
 def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     """Equalize DP shares with zero-mask datums; their outputs are dropped after the loss pass."""
     remainder = len(slot_datums) % dp_size
@@ -313,7 +320,7 @@ class MilesBackend:
         stepped (its error closes the model: gradients of a rejected group must never be applied)."""
         failed, gate_metrics, plans = {}, {}, {}
         for slot in adam_params_by_slot:
-            plan = plans[slot] = self.gate_window.plan(slot)
+            plan = plans[slot] = self.gate_window.plan(slot, _judge_groups())
             self.gate_window.clear(slot)
             for batch_id, datums, config in plan.replays:
                 result = await self._execute_batch("forward_backward", batch_id, datums, "reliquary_gate", config)
