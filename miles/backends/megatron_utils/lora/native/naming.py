@@ -68,8 +68,12 @@ class ConverterNaming:
 
     def _global_shape(self, weight: nn.Parameter) -> list[int]:
         shape = list(weight.shape)
-        # MCore marks only expert params allreduce=False; they shard over expert TP, pinned to 1 here
-        if weight.tensor_model_parallel and getattr(
+        # MCore marks only expert params allreduce=False; they shard over expert TP, pinned to 1 here.
+        # A plain nn.Linear (replicated GDN) has no TP markers until get_model sets the defaults.
+        tensor_parallel = getattr(
+            weight, "tensor_model_parallel", False
+        )  # config-access-exempt: plain torch parameters carry no tensor-parallel marker yet
+        if tensor_parallel and getattr(
             weight, "allreduce", True
         ):  # config-access-exempt: distributed parameters may carry an optional allreduce marker
             shape[weight.partition_dim] *= self.tp_size

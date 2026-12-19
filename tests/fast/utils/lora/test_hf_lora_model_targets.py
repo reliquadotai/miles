@@ -28,6 +28,7 @@ _NATIVE_MODELS = (
     "qwen3_5_moe_text",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen4_moe",
     "gpt_oss",
     "deepseek_v2",
     "deepseek_v3",
@@ -37,7 +38,7 @@ _NATIVE_MODELS = (
     "glm_moe_dsa",
     "glm5_next",
 )
-_MULTIMODAL_MODELS = {"qwen3_5", "qwen3_5_moe", "glm5_next"}
+_MULTIMODAL_MODELS = {"qwen3_5", "qwen3_5_moe", "qwen4_moe", "glm5_next"}
 
 
 def _small_config(model_type, overrides):
@@ -51,13 +52,13 @@ def _small_config(model_type, overrides):
         head_dim=8,
         max_position_embeddings=64,
     )
-    if model_type in {"qwen3_moe", "qwen3_next", "qwen3_5_moe_text", "qwen3_5_moe"}:
+    if model_type in {"qwen3_moe", "qwen3_next", "qwen3_5_moe_text", "qwen3_5_moe", "qwen4_moe"}:
         text.update(num_experts=2, num_experts_per_tok=1, moe_intermediate_size=16)
     if model_type in {"qwen3_moe", "qwen3_next"}:
         text.update(decoder_sparse_step=2, mlp_only_layers=[])
-    if model_type in {"qwen3_next", "qwen3_5_moe_text", "qwen3_5_moe"}:
+    if model_type in {"qwen3_next", "qwen3_5_moe_text", "qwen3_5_moe", "qwen4_moe"}:
         text.update(shared_expert_intermediate_size=16)
-    if model_type == "qwen3_next" or model_type.startswith("qwen3_5"):
+    if model_type == "qwen3_next" or model_type.startswith(("qwen3_5", "qwen4")):
         text.update(
             layer_types=["linear_attention", "full_attention"],
             linear_key_head_dim=8,
@@ -152,7 +153,7 @@ def test_native_model_coverage():
     ]
     + [
         pytest.param(name, {"layer_types": [kind, kind]}, id=f"{name}-{kind}")
-        for name in ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
+        for name in ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text", "qwen4_moe")
         for kind in ("full_attention", "linear_attention")
     ]
     + [
@@ -348,3 +349,15 @@ def test_remote_code_native_families_name_their_checkpoints_projections(config):
     """Native trains these families; their adapter checkpoint and export need the HF layout."""
     layout = get_hf_lora_targets(config)
     assert set(layout.attention + layout.mlp + layout.unembed) == _REMOTE_CHECKPOINT_PROJECTIONS[config["model_type"]]
+
+
+def test_qwen4_layout_is_the_served_set_and_keeps_every_projection_whole():
+    """Qwen4 adapts the 5 GDN projections and the shared expert only; no GDN module splits into components."""
+    from miles.utils.lora.hf_lora_targets import QWEN4_LORA_TARGETS
+
+    config = _small_config("qwen4_moe", {}).to_dict()
+    layout = get_hf_lora_targets(config)
+    targets = resolve_hf_lora_targets(config, target_modules=["attn", "mlp"])
+    assert {target.removeprefix("model.language_model.layers.*.") for target in targets} == set(QWEN4_LORA_TARGETS)
+    assert layout.component_rows_by_fused_module == ()
+    assert layout.unembed == ("lm_head",) and not layout.default_train_unembed

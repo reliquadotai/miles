@@ -37,7 +37,11 @@ from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionWeightVersionUtils,
 )
-from miles.backends.training_utils.replay.data import fill_replay_data, register_replay_list_sequential
+from miles.backends.training_utils.replay.data import (
+    fill_rollout_replay_data,
+    register_replay_list_sequential,
+    uses_rollout_replay,
+)
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
@@ -215,6 +219,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.args, f"use_{m.name}_replay", False
                 )  # config-access-exempt: attribute selected at runtime from f'use_{m.name}_replay'
                 m.enable_check_replay_result = m.enabled and self.args.ci_test
+            routing_replay_manager.stats_epsilon = self.args.rollout_routing_stats_epsilon
 
         checkpointing_context = None
         if recv_ckpt_src_rank is not None:
@@ -747,9 +752,7 @@ class MegatronTrainRayActor(TrainRayActor):
         return TrainStepOutput(outcome=train_step_outcome, values=values)
 
     def _use_rollout_replay(self, m) -> bool:
-        return getattr(
-            self.args, f"use_rollout_{m.name}_replay", False
-        )  # config-access-exempt: attribute selected at runtime from f'use_rollout_{m.name}_replay'
+        return uses_rollout_replay(self.args, m)
 
     @with_logs
     def _train_actor(
@@ -770,22 +773,13 @@ class MegatronTrainRayActor(TrainRayActor):
             assert num_optimizer_steps == 1, f"{option} requires 1 optimizer step, got {num_optimizer_steps}"
             assert rollout_data.get("log_probs") is None, f"{option} requires rollout data without actor log probs"
 
-        for m in all_replay_managers:
-            if self._use_rollout_replay(m):
-                fill_replay_data(
-                    args=self.args,
-                    models=self.model,
-                    data_iterator=data_iterator,
-                    num_microbatches=num_microbatches,
-                    rollout_data=rollout_data,
-                    data_key=m.data_key,
-                    replay_list=m.replays,
-                    register_replay_list_func=m.register_replay_list_func,
-                    if_sp_region=m.if_sp_region,
-                    indices_are_token_positions=m.replay_indices_are_token_positions,
-                    sequence_first=m is routing_replay_manager,
-                    kept_in_train_dump=m.kept_in_train_dump,
-                )
+        fill_rollout_replay_data(
+            args=self.args,
+            models=self.model,
+            data_iterator=data_iterator,
+            num_microbatches=num_microbatches,
+            rollout_data=rollout_data,
+        )
 
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:

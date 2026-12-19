@@ -263,6 +263,15 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_routing_stats_epsilon: A[
+        float | None,
+        Arg(
+            help=(
+                "With --use-rollout-routing-replay on the megatron backend: count, per token, the MoE layers "
+                "whose replayed experts' lowest router logit is more than this below the best other expert's."
+            )
+        ),
+    ] = None
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

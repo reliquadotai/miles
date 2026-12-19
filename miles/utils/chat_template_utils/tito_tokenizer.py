@@ -482,6 +482,18 @@ class Qwen38SmallTITOTokenizer(Qwen3TITOTokenizer):
     )
 
 
+class Qwen4TITOTokenizer(Qwen3TITOTokenizer):
+    """Qwen4 reasoning-effort template with the Qwen3 token boundary."""
+
+    tool_call_parser = "qwen3_coder"
+
+    FIXED_TEMPLATE = FixedTemplate(
+        template="qwen4_fixed.jinja",
+        extra_kwargs={"preserve_thinking": True},
+        consistant_kwargs=["enable_thinking", "reasoning_effort"],
+    )
+
+
 class QwenNextTITOTokenizer(Qwen3TITOTokenizer):
     """Qwen3-Thinking-2507 / Qwen3-Next-Thinking — same boundary behavior as
     Qwen3, distinct (shared) fixed template."""
@@ -1148,6 +1160,7 @@ class TITOTokenizerType(StrEnum):
     QWEN36 = "qwen36"
     QWEN38_SMALL = "qwen38small"
     QWEN4_EXP = "qwen4exp"
+    QWEN4 = "qwen4"
     QWENNEXT = "qwennext"
     GLM47 = "glm47"
     GLM53 = "glm53"
@@ -1176,6 +1189,8 @@ class TITOTokenizerType(StrEnum):
                 return Qwen36TITOTokenizer
             case cls.QWEN38_SMALL | cls.QWEN4_EXP:
                 return Qwen38SmallTITOTokenizer
+            case cls.QWEN4:
+                return Qwen4TITOTokenizer
             case cls.QWENNEXT:
                 return QwenNextTITOTokenizer
             case cls.GLM47:

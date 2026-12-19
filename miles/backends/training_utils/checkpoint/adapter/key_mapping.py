@@ -132,7 +132,13 @@ _GATE_UP_COMPONENTS = ("gate_proj", "up_proj")
 
 def fused_leaves(parent: str, targets: HfLoraTargets) -> dict[str, tuple[str, ...]]:
     """HF-fused module leaf -> the component leaves it splits into, for modules under ``parent``."""
-    leaves = {leaf: components for leaf, components in GDN_IN_PROJ_COMPONENTS_BY_MODULE.items() if len(components) > 1}
+    # a family declaring no component rows (Qwen4) serves its GDN in_proj whole
+    rows = dict(targets.component_rows_by_fused_module)
+    leaves = {
+        leaf: components
+        for leaf, components in GDN_IN_PROJ_COMPONENTS_BY_MODULE.items()
+        if len(components) > 1 and leaf in rows
+    }
     if targets.packed_expert_gate_up_layout is not None and parent.endswith(".experts"):
         leaves[_PACKED_GATE_UP] = _GATE_UP_COMPONENTS
     return leaves

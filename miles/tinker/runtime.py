@@ -32,6 +32,7 @@ from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.gate_ledger import record_step_verdicts
 from miles.tinker.core.gate_window import GateWindow, step_gate_metrics
 from miles.tinker.core.types import OwnershipError, UserInputError
+from miles.tinker.routing import build_routing
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME, list_checkpoint_files
 from miles.tinker.server.encoding import EXTRA_OUTPUTS
 from miles.utils import object_store
@@ -49,8 +50,17 @@ DATUM_TO_BATCH_KEYS = {
     "draw_mask": "draw_mask",
     "draw_temperature": "draw_temperature",
     "sequence_ratio_mask": "sequence_ratio_mask",
+    # int32 (len(tokens) - 1, layers, top_k), routing base only; not a loss input
+    "rollout_routed_experts": "rollout_routed_experts",
 }
 
+
+
+def _judge_groups():
+    """The reliquary_gate group judge, imported on first use (it needs the reliquary package)."""
+    from miles.backends.training_utils.loss.hub.reliquary_gate import judge_groups
+
+    return judge_groups
 
 def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     """Equalize DP shares with zero-mask datums; their outputs are dropped after the loss pass."""
@@ -78,6 +88,13 @@ def _build_train_data(slot_datums: list) -> dict:
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
         if datum_key in datums[0]:
             train_data[batch_key] = [datum[datum_key] for datum in datums]
+    if "rollout_routed_experts" in train_data:
+        # decoded here, one batch at a time; DP fillers share their datum's
+        built = {}
+        train_data["rollout_routed_experts"] = [
+            built[id(v)] if id(v) in built else built.setdefault(id(v), build_routing(v))
+            for v in train_data["rollout_routed_experts"]
+        ]
     return train_data
 
 
@@ -257,7 +274,8 @@ class MilesBackend:
     async def _execute_batch(
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
-        train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
+        # off the event loop: the routing decode (zlib, sort, sha256, int32 fill) is CPU work
+        train_data = await asyncio.to_thread(_build_train_data, _pad_to_dp_multiple(slot_datums, self.dp_size))
         if self.full_training:
             if any(slot != 0 for slot, _ in slot_datums):
                 raise UserInputError("full training has one model in slot zero")
@@ -277,6 +295,9 @@ class MilesBackend:
                         "logprobs": datum_output["logprobs"].tolist(),
                         **{key: datum_output[key].tolist() for key in EXTRA_OUTPUTS if key in datum_output},
                     }
+                    if "routing_over" in datum_output:
+                        # gateway-only: the service takes it out before the client's result
+                        by_index[index]["routing_over"] = datum_output["routing_over"].tolist()
         outputs = [by_index[index] for index in range(len(slot_datums))]
         if loss_fn == "reliquary_gate":
             if method == "forward_backward":
@@ -299,7 +320,7 @@ class MilesBackend:
         stepped (its error closes the model: gradients of a rejected group must never be applied)."""
         failed, gate_metrics, plans = {}, {}, {}
         for slot in adam_params_by_slot:
-            plan = plans[slot] = self.gate_window.plan(slot)
+            plan = plans[slot] = self.gate_window.plan(slot, _judge_groups())
             self.gate_window.clear(slot)
             for batch_id, datums, config in plan.replays:
                 result = await self._execute_batch("forward_backward", batch_id, datums, "reliquary_gate", config)

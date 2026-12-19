@@ -276,3 +276,38 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+async def test_the_train_data_build_runs_off_the_event_loop(monkeypatch):
+    """Decoding a batch's routing is CPU work: another coroutine keeps running while it builds."""
+    import asyncio
+    import time
+
+    from miles.tinker import runtime
+
+    def slow_build(slot_datums):
+        time.sleep(0.3)
+        return _build_train_data(slot_datums)
+
+    monkeypatch.setattr(runtime, "_build_train_data", slow_build)
+    backend = MilesBackend(trainer=None, router_url="http://router", lora_layout=None)
+
+    async def fake_call_trainer(method, batch_id, train_data):
+        return [{"per_datum": [{"sample_index": 0, "loss": 1.0, "logprobs": torch.tensor([-0.1])}]}]
+
+    backend._call_trainer = fake_call_trainer
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker():
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0)
+    await backend.forward_backward(1, [(0, _datum([1, 2]))], "cross_entropy", {})
+    done.set()
+    await task
+    assert ticks >= 5

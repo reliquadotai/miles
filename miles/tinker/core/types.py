@@ -171,7 +171,7 @@ class ModelRecord:
     saved_version: int | None = None
     last_save_at: float = field(default_factory=time.monotonic)
     # a failed automatic save waits a full period too (no retry storm while the market is down)
-    last_auto_attempt_at: float = 0.0
+    last_auto_attempt_at: float = float("-inf")  # never attempted, whatever the clock origin
     auto_saves: list[int] = field(default_factory=list)  # steps of the kept automatic saves, oldest first
 
 

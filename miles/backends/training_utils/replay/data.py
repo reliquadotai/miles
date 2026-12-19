@@ -4,6 +4,7 @@ import torch
 
 from miles.backends.training_utils.data.context_parallel import slice_with_cp
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 
 
 class RegisterReplayListFunc(Protocol):
@@ -41,6 +42,7 @@ def fill_replay_data(
     indices_are_token_positions=False,
     sequence_first=False,
     kept_in_train_dump=False,
+    routing_stats=False,
 ):
     """Load rollout replay tensors into module replay queues.
 
@@ -64,6 +66,12 @@ def fill_replay_data(
     tp_rank = parallel_state.tp.rank
     tp_size = parallel_state.tp.size
     qkv_format = args.qkv_format
+    sp_slicing = args.train_backend == "megatron" and args.backend.sequence_parallel and if_sp_region
+    # refused at boot too (_check_rollout_routing_replay_args)
+    if routing_stats and parallel_state.cp.size > 1:
+        raise ValueError("routing stats need context parallel 1")
+    if routing_stats and sp_slicing and tp_size > 1:
+        raise ValueError("routing stats need sequence parallel off (or tensor parallel 1)")
 
     def pad_func(data, pad):
         _, num_layers, topk = data.shape
@@ -127,7 +135,7 @@ def fill_replay_data(
                     replay_data = pad_func(replay_data, pad)
 
         # sequence_parallel is Megatron-only; FSDP has tp_size == 1 so the slice is a no-op there.
-        if args.train_backend == "megatron" and args.backend.sequence_parallel and if_sp_region:
+        if sp_slicing:
             seqlen = replay_data.size(0)
             assert seqlen % tp_size == 0
             start, end = seqlen // tp_size * tp_rank, seqlen // tp_size * (tp_rank + 1)
@@ -141,3 +149,30 @@ def fill_replay_data(
 
     for iterator in data_iterator:
         iterator.reset()
+
+
+def uses_rollout_replay(args, manager) -> bool:
+    return getattr(
+        args, f"use_rollout_{manager.name}_replay", False
+    )  # config-access-exempt: attribute selected at runtime from f'use_rollout_{m.name}_replay'
+
+
+def fill_rollout_replay_data(*, args, models, data_iterator, num_microbatches, rollout_data) -> None:
+    """Fill every replay manager that replays rollout data from ``rollout_data``."""
+    for m in all_replay_managers:
+        if uses_rollout_replay(args, m):
+            fill_replay_data(
+                args=args,
+                models=models,
+                data_iterator=data_iterator,
+                num_microbatches=num_microbatches,
+                rollout_data=rollout_data,
+                data_key=m.data_key,
+                replay_list=m.replays,
+                register_replay_list_func=m.register_replay_list_func,
+                if_sp_region=m.if_sp_region,
+                indices_are_token_positions=m.replay_indices_are_token_positions,
+                sequence_first=m is routing_replay_manager,
+                kept_in_train_dump=m.kept_in_train_dump,
+                routing_stats=m.stats_epsilon is not None,
+            )

@@ -14,9 +14,10 @@ from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
 from miles.tinker.full_training import FullTrainingBackend
-from miles.tinker.market_sampler import MarketBackend, drain, market_settings, mount_adapter_route
+from miles.tinker.market_sampler import MarketBackend, market_forwarders, market_settings, mount_adapter_route
 from miles.tinker.mirror import CheckpointMirror, task_id_from_market_url
 from miles.tinker.restore import CheckpointRestorer
+from miles.tinker.routing import DatumRouting, parse_routing_shape
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app, internal_token
 from miles.tinker.server.encoding import assert_installed_sdk_version
@@ -124,20 +125,23 @@ async def serve(args, *, disposer: Disposer):
         await backend.pin_snapshot(None, None)
     else:
         backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size)
-    market = mirror = None
+    market = mirror = routing = None
+    if args.tinker_routing is not None:
+        assert args.tinker_market_url is not None, "--tinker-routing needs --tinker-market-url"
+        routing = DatumRouting(parse_routing_shape(args.tinker_routing), args.tinker_routing_max_bytes)
     if args.tinker_market_url is not None:
         assert not args.tinker_full_training, "Tinker mode serves LoRA training"
         assert args.tinker_public_url, "Tinker mode needs --tinker-public-url: miners fetch adapters there"
         token, secret = market_settings()
         backend = market = MarketBackend(backend, market_url=args.tinker_market_url, token=token, secret=secret,
-                                         public_url=args.tinker_public_url)
+                                         public_url=args.tinker_public_url, routing=routing is not None)
         # named saves are acknowledged once in the order's bucket (the market grants the URLs)
         task_id = args.tinker_task_id or task_id_from_market_url(args.tinker_market_url)
         assert task_id, "Tinker mode needs --tinker-task-id (or a market URL ending in /rl/<task_id>/trainer)"
         mirror = CheckpointMirror(args.tinker_market_url, token, task_id=task_id)
     # a weights state a lost pod saved is fetched back from the order's bucket before a load
     restore = None if mirror is None else CheckpointRestorer(mirror, backend, config.checkpoint_root).restore
-    service = TinkerService(backend, config, mirror=mirror, restore=restore)
+    service = TinkerService(backend, config, mirror=mirror, restore=restore, routing=routing)
     app = build_app(service, internal_token=internal_token())
     if market is not None:
         mount_adapter_route(app, market)
@@ -151,9 +155,10 @@ async def serve(args, *, disposer: Disposer):
     service_task = asyncio.create_task(service.run())
     server_task = asyncio.create_task(server.serve())
     if market is not None:
-        verdict_task = asyncio.create_task(market.forward_verdicts(drain(service.sample_verdicts)))
-        verdict_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
-            "verdict forwarding stopped: %s", task.exception()))
+        for forwarder in market_forwarders(market, service):
+            forward_task = asyncio.create_task(forwarder)
+            forward_task.add_done_callback(lambda task: task.cancelled() or task.exception() and logger.error(
+                "market forwarding stopped: %s", task.exception()))
     try:
         done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
         for task in done:

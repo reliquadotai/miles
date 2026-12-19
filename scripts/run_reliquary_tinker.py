@@ -26,7 +26,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     model_dir: str = "/root/models"
     save_dir: str | None = None
     megatron_path: str = "/root/Megatron-LM"
-    # bridge: Megatron-Bridge LoRA; raw: miles-native LoRA, dense models only (not this default MoE)
+    # bridge: Megatron-Bridge LoRA; raw: miles-native LoRA (the only mode qwen4_moe boots on, with attn,mlp)
     megatron_to_hf_mode: Literal["bridge", "raw"] = "bridge"
 
     num_gpus_per_node: int = 8

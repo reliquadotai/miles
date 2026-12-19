@@ -35,6 +35,7 @@ _EXPECTED_FIXED_TEMPLATES = {
         "qwen3.8_small_and_flash_next_fixed.jinja",
         {"preserve_thinking": True},
     ),
+    TITOTokenizerType.QWEN4: ("qwen4_fixed.jinja", {"preserve_thinking": True}),
     TITOTokenizerType.QWENNEXT: ("qwen3_thinking_2507_and_next_fixed.jinja", {"clear_thinking": False}),
     TITOTokenizerType.GLM47: (None, {"clear_thinking": False}),
     TITOTokenizerType.GLM53: (None, {"clear_thinking": False, "enable_thinking": True}),

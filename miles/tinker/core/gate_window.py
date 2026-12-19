@@ -51,9 +51,8 @@ class GateWindow:
     def clear(self, slot: int) -> None:
         self._batches.pop(slot, None)
 
-    def plan(self, slot: int, judge=None) -> BackOutPlan:
-        if judge is None:
-            from miles.backends.training_utils.loss.hub.reliquary_gate import judge_groups as judge
+    def plan(self, slot: int, judge) -> BackOutPlan:
+        """``judge``: ``judge_groups`` of the reliquary_gate loss, passed in by the runtime."""
         batches = self._batches.get(slot, [])
         rows = [(b, i) for b in batches for i in range(len(b.datums))]
         if not rows:

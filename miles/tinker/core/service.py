@@ -96,8 +96,12 @@ class TinkerService:
         config: GatewayConfig,
         mirror: CheckpointMirror | None = None,
         restore: Callable[[str, str], Awaitable[bool]] | None = None,
+        routing=None,
     ) -> None:
         self.backend = backend
+        # Tinker mode on a routing base: builds each datum's routing rows from its matched samples
+        # (miles.tinker.routing.DatumRouting); None on a plain base
+        self.routing = routing
         self.config = config
         # Tinker mode: named saves are acknowledged once in the market's bucket; None keeps them on this disk only
         self.mirror = mirror
@@ -139,6 +143,9 @@ class TinkerService:
             else None
         )
         self.sample_verdicts: collections.deque = collections.deque(maxlen=100_000)
+        # routing base: per sample, the routing statistic the market's group rule reads (job_id, index, cells_over,
+        # cells), posted by the verdict sender
+        self.routing_stats: collections.deque = collections.deque(maxlen=100_000)
         # set by final_save(): training calls are refused from then on
         self.stopped = False
 
@@ -412,6 +419,8 @@ class TinkerService:
                 validation_error = str(error)
         if validation_error is None and op == CommandOp.FORWARD_BACKWARD:
             self._mark_drawn_positions(tenant, payload)
+        if validation_error is None and op.is_batch():
+            self._attach_routing(tenant, payload)
         model_queue.submit(
             Command(
                 model_id=model_id,
@@ -437,6 +446,19 @@ class TinkerService:
             datum["draw_keys"], datum["draw_mask"] = drawn.keys, drawn.mask
             datum["draw_temperature"] = drawn.temperature
             datum["sample_matches"] = drawn.matches
+
+    def _attach_routing(self, tenant: str, payload: dict) -> None:
+        """Routing base: every datum of a batch command gets ``rollout_routed_experts`` (``len(tokens) - 1`` rows),
+        outside its loss inputs; rows no matched sample covers take the router's own choice. Held as the matched
+        samples' transport texts; runtime decodes it when the batch is dispatched."""
+        if self.routing is None or self.samples is None:
+            return
+        for datum in payload["datums"]:
+            tokens = datum["tokens"]
+            matches = datum.get("sample_matches")
+            if matches is None:
+                matches = self.samples.match(tenant, tokens)
+            datum["rollout_routed_experts"] = self.routing.pending(self.samples, matches, len(tokens) - 1)
 
     def _record_sample_verdicts(self, refs, outputs) -> None:
         """One verdict per matched sample: the row's admission, and the Gumbel gaps inside the sample's span."""
@@ -464,6 +486,26 @@ class TinkerService:
                     "paid": admitted and max_gap <= self.config.pay_gap,
                 })
 
+    def _record_routing_stats(self, refs, routing_over) -> None:
+        """Per sample, over the completion rows replayed from it (its prompt rows never count): ``cells_over`` sums
+        ``routing_over`` over them, ``cells`` = rows x layers."""
+        for ref, over in zip(refs, routing_over, strict=True):
+            pending = ref.datum.get("rollout_routed_experts")
+            if over is None or getattr(pending, "replayed_rows", None) is None:
+                continue
+            meta = pending.meta
+            for sample_id, rows in pending.completion_rows().items():
+                draw = meta.get(sample_id) or {}
+                job_id, index = draw.get("job_id"), draw.get("index")
+                if job_id is None or index is None:
+                    continue
+                self.routing_stats.append({
+                    "job_id": job_id,
+                    "index": int(index),
+                    "cells_over": int(sum(over[r] for r in rows)),
+                    "cells": len(rows) * self.routing.shape.layers,
+                })
+
     def retrieve_future(self, tenant: str, request_id: str) -> RequestFuture | None:
         return self.futures.get(request_id, tenant)
 
@@ -485,8 +527,11 @@ class TinkerService:
             return
 
         assert len(outputs) == len(refs), f"unit returned {len(outputs)} outputs for {len(refs)} datums"
+        routing_over = [output.pop("routing_over", None) for output in outputs]
         if self.samples is not None and batch.op == CommandOp.FORWARD_BACKWARD:
             self._record_sample_verdicts(refs, outputs)
+            if self.routing is not None:
+                self._record_routing_stats(refs, routing_over)
         for ref, output in zip(refs, outputs, strict=True):
             request = ref.request
             if request.record_output(ref.local_index, output):
@@ -1240,12 +1285,14 @@ class TinkerService:
     def _register_sample(self, tenant: str | None, sequence_id: str, payload: dict, sequence: dict) -> None:
         """A sequence the sampler drew under the forced draw (it returns one ``draw_keys`` entry per token)."""
         keys = sequence.pop("draw_keys", None)
+        routing, routing_sha256 = sequence.pop("routing", None), sequence.pop("routing_sha256", None)
         if self.samples is None or keys is None or tenant is None:
             return
         temperature = (payload.get("sampling_params") or {}).get("temperature")
         self.samples.register(tenant, sequence_id, payload["prompt_tokens"], sequence["tokens"], keys,
                               sequence.pop("draw_meta", None),
-                              temperature=1.0 if temperature is None else float(temperature))
+                              temperature=1.0 if temperature is None else float(temperature),
+                              routing=routing, routing_sha256=routing_sha256)
 
     def cancel(self, tenant: str, request_id: str) -> None:
         """Cancel an in-flight sampling future; training commands have no

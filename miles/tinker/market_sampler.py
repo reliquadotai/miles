@@ -8,7 +8,10 @@
 * the job goes to the market (``POST /tinker/jobs``) and its result is long-polled (``GET .../result``);
 * each returned sequence carries the draw keys THIS gateway derives from the nonce (``draw_keys``), never the
   miner's, and who drew it (``draw_meta``): the service registers it, and the training forward that uses it verifies
-  it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay).
+  it and reports the verdict (``forward_verdicts``, posted to ``/tinker/verdicts`` for pay);
+* on a routing base (``routing=True``) each job asks for ``routing: "upload"`` and each sequence keeps the market's
+  ``routing`` and ``routing_sha256``, registered with the sample; the verdict sender also posts, once per sample,
+  the routing statistic the market's group rule reads (``/tinker/routing-stats``).
 
 Not served through the market: prompt logprobs (no prefill path on the miners) and string stop sequences (the draw
 is over tokens: stop token ids only).
@@ -25,6 +28,7 @@ import os
 import tarfile
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -39,6 +43,11 @@ RESULT_POLL_S = 20.0
 SAMPLE_TIMEOUT_S = 900.0
 VERDICT_FLUSH_S = 10.0
 RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
+ROUTING_STATS_RETRIES = 3
+ROUTING_STATS_TIMEOUT_S = 10.0
+ROUTING_STATS_CONCURRENCY = 32
+# (job_id, index) already posted, oldest dropped first
+ROUTING_STATS_SEEN = 200_000
 
 
 class _Unreachable(Exception):
@@ -73,8 +82,10 @@ class MarketBackend:
                  http: httpx.AsyncClient | None = None, sample_timeout_s: float = SAMPLE_TIMEOUT_S,
                  draw_keys: Callable[[str, int, int], list[int]] = _draw_keys,
                  now: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable] = asyncio.sleep, routing: bool = False) -> None:
         self._backend = backend
+        self.routing = routing
+        self._warned_no_routing = False
         self.market_url = market_url.rstrip("/")
         self.public_url = public_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {token}"}
@@ -89,6 +100,7 @@ class MarketBackend:
         self._now = now
         self._sleep = sleep
         self.adapters: dict[str, bytes] = {}          # sha256 -> tar, served to miners
+        self._stats_seen: OrderedDict[tuple[str, int], None] = OrderedDict()
         self._packed: dict[str, str] = {}             # adapter path -> sha256
 
     def __getattr__(self, name):
@@ -122,6 +134,8 @@ class MarketBackend:
                "num_samples": int(payload.get("num_samples", 1)), "max_tokens": int(params["max_tokens"]),
                "temperature": temperature, "stop": list(stop or []), "adapter": self._adapter(lora_path),
                "nonce": nonce}
+        if self.routing:
+            job["routing"] = "upload"
         deadline = self._now() + self.sample_timeout_s
         jobs = f"{self.market_url}/tinker/jobs"
         try:
@@ -151,10 +165,18 @@ class MarketBackend:
         sequences = []
         for index, seq in enumerate(result["sequences"]):
             tokens = list(seq["tokens"])
-            sequences.append({"tokens": tokens, "logprobs": list(seq["logprobs"]),
-                              "stop_reason": seq["stop_reason"],
-                              "draw_keys": self._draw_keys(nonce, index, len(tokens)),
-                              "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}})
+            sequence = {"tokens": tokens, "logprobs": list(seq["logprobs"]),
+                        "stop_reason": seq["stop_reason"],
+                        "draw_keys": self._draw_keys(nonce, index, len(tokens)),
+                        "draw_meta": {"miner": result["miner"], "job_id": job_id, "index": index}}
+            if self.routing:
+                sequence["routing"] = seq.get("routing")
+                sequence["routing_sha256"] = seq.get("routing_sha256")
+                if sequence["routing"] is None and not self._warned_no_routing:
+                    self._warned_no_routing = True
+                    logger.warning("--tinker-routing is set but the market delivered a sequence without routing "
+                                   "(job %s): such samples take the router's own choice", job_id)
+            sequences.append(sequence)
         return {"sequences": sequences}
 
     async def _call(self, method: str, url: str, deadline: float, **kw) -> httpx.Response:
@@ -180,15 +202,65 @@ class MarketBackend:
         while True:
             await sleep(VERDICT_FLUSH_S)
             pending.extend(take())
-            if not pending:
+            if pending:
+                try:
+                    reply = await self._http.post(f"{self.market_url}/tinker/verdicts", json={"verdicts": pending},
+                                                  headers=self._headers)
+                    if reply.status_code == 200:
+                        pending = []
+                except httpx.HTTPError as error:
+                    logger.warning("verdicts not delivered (%s); kept for the next flush", error)
+
+    async def forward_routing_stats(self, take: Callable[[], list[dict]],
+                                    sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """Posts the service's routing statistics every ``VERDICT_FLUSH_S``; its own task, so a slow stats route
+        never delays the verdicts."""
+        while True:
+            await sleep(VERDICT_FLUSH_S)
+            await self.post_routing_stats(take(), sleep)
+
+    async def post_routing_stats(self, stats: list[dict],
+                                 sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
+        """One ``POST /tinker/routing-stats`` per ``(job_id, index)`` not posted before."""
+        fresh = []
+        for stat in stats:
+            key = (stat["job_id"], stat["index"])
+            if key in self._stats_seen:
                 continue
+            self._stats_seen[key] = None
+            if len(self._stats_seen) > ROUTING_STATS_SEEN:
+                self._stats_seen.popitem(last=False)
+            fresh.append(stat)
+        gate = asyncio.Semaphore(ROUTING_STATS_CONCURRENCY)
+
+        async def post(stat: dict) -> None:
+            async with gate:
+                await self._post_routing_stat(stat, sleep)
+
+        await asyncio.gather(*(post(stat) for stat in fresh))
+
+    async def _post_routing_stat(self, stat: dict, sleep: Callable[[float], Awaitable]) -> None:
+        """5xx and httpx errors are retried ``ROUTING_STATS_RETRIES`` times, then the statistic is dropped; a 404
+        (commitment unknown or expired) is final."""
+        url = f"{self.market_url}/tinker/routing-stats"
+        for attempt in range(ROUTING_STATS_RETRIES + 1):
             try:
-                reply = await self._http.post(f"{self.market_url}/tinker/verdicts", json={"verdicts": pending},
-                                              headers=self._headers)
-                if reply.status_code == 200:
-                    pending = []
+                reply = await self._http.post(url, json=stat, headers=self._headers, timeout=ROUTING_STATS_TIMEOUT_S)
+                if reply.status_code == 404:
+                    logger.debug("routing stats %s/%s: no such commitment", stat["job_id"], stat["index"])
+                    return
+                if reply.status_code < 500:
+                    if reply.status_code != 200:
+                        logger.warning("routing stats %s/%s refused: HTTP %s %s", stat["job_id"], stat["index"],
+                                       reply.status_code, reply.text[:200])
+                    return
+                problem = f"HTTP {reply.status_code}"
+            # any httpx error (a decoding error too): the forwarder task must outlive it
             except httpx.HTTPError as error:
-                logger.warning("verdicts not delivered (%s); kept for the next flush", error)
+                problem = f"{type(error).__name__} {error}".strip()
+            if attempt < ROUTING_STATS_RETRIES:
+                await sleep(RETRY_BACKOFF_S[attempt])
+        logger.warning("routing stats %s/%s not delivered (%s); dropped", stat["job_id"], stat["index"], problem)
 
 
 def drain(queue) -> Callable[[], list[dict]]:
@@ -199,6 +271,16 @@ def drain(queue) -> Callable[[], list[dict]]:
         return out
 
     return take
+
+
+def market_forwarders(market: MarketBackend, service,
+                      sleep: Callable[[float], Awaitable] = asyncio.sleep) -> list[Awaitable[None]]:
+    """The gateway's market forwarders, one task each: the verdicts; on a routing base also the routing
+    statistics."""
+    forwarders = [market.forward_verdicts(drain(service.sample_verdicts), sleep)]
+    if service.routing is not None:
+        forwarders.append(market.forward_routing_stats(drain(service.routing_stats), sleep))
+    return forwarders
 
 
 def mount_adapter_route(app, market: MarketBackend) -> None:

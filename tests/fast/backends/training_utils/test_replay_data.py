@@ -212,3 +212,89 @@ class TestNativeReplayOwnership:
 
         assert len(replay.recorded) == 1
         torch.testing.assert_close(replay.recorded[0], torch.tensor([[11], [12], [-1], [-1]]))
+
+
+def _routed_sample(index, num_tokens, routed):
+    from miles.utils.types import Sample
+
+    return Sample(
+        index=index,
+        tokens=list(range(num_tokens)),
+        response_length=2,
+        reward=1.0,
+        rollout_routed_experts=routed,
+    )
+
+
+def test_sample_without_routing_is_all_natural(monkeypatch):
+    import numpy as np
+
+    from miles.ray.rollout import train_data_conversion
+    from miles.utils.replay_base import NATURAL
+
+    monkeypatch.setattr(
+        train_data_conversion, "_post_process_rewards", lambda args, samples, *a, **k: ([1.0] * 2, [1.0] * 2)
+    )
+    routed = np.arange(4 * 3 * 2, dtype=np.int32).reshape(4, 3, 2)
+    samples = [_routed_sample(0, 5, routed), _routed_sample(1, 7, None)]
+    args = SimpleNamespace(
+        enable_sample_ownership_checker=False,
+        use_output_store=False,
+        rollout_top_logprobs_num=0,
+        use_rollout_routing_replay=True,
+        use_rollout_indexer_replay=False,
+        multimodal_token_space_processing=False,
+        use_dynamic_global_batch_size=False,
+    )
+
+    data = train_data_conversion.convert_samples_to_train_data(args, samples, {}, None, None)
+
+    first, second = data["rollout_routed_experts"]
+    assert first is routed
+    assert second.shape == (6, 3, 2) and second.dtype == np.int32
+    assert (second == NATURAL).all()
+
+
+def test_rollout_data_none_entry_becomes_natural():
+    import numpy as np
+
+    from miles.utils.replay_base import NATURAL, fill_natural_rows
+
+    routed = np.zeros((2, 3, 2), dtype=np.int32)
+    first, second = fill_natural_rows([routed, None], [2, 4])
+    assert first is routed
+    assert second.shape == (4, 3, 2) and second.dtype == np.int32 and (second == NATURAL).all()
+    assert fill_natural_rows([None, None], [2, 4]) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "cp_size,tp_size,sequence_parallel,match",
+    [(2, 1, False, "routing stats need context parallel 1"), (1, 2, True, "routing stats need sequence parallel off")],
+    ids=["context_parallel", "sequence_parallel"],
+)
+def test_routing_stats_refuse_context_or_sequence_parallel(monkeypatch, cp_size, tp_size, sequence_parallel, match):
+    state = SimpleNamespace(cp=SimpleNamespace(size=cp_size, rank=0), tp=SimpleNamespace(size=tp_size, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=sequence_parallel),
+        data_pad_size_multiplier=2,
+        save_debug_train_data=None,
+    )
+    batch = {"routes": [torch.zeros(2, 1, 1)], "tokens": [torch.arange(3)], "max_seq_lens": None}
+    iterator = SimpleNamespace(reset=lambda: None, get_next=lambda keys: batch)
+
+    with pytest.raises(ValueError, match=match):
+        fill_replay_data(
+            args=args,
+            models=None,
+            data_iterator=[iterator],
+            num_microbatches=[1],
+            rollout_data=batch,
+            data_key="routes",
+            replay_list=[_Replay()],
+            register_replay_list_func=register_replay_list_sequential,
+            routing_stats=True,
+        )
