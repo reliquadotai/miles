@@ -47,6 +47,15 @@ def test_qwen4_model_args_match_config():
     assert "--mtp-num-layers" not in flags
 
 
+def test_qwen4_model_args_install_the_ple_hooks():
+    # The PLE layers read n-gram ids that only the custom provider's forward hooks publish (a gateway run without it
+    # fails at the first forward).
+    flags = _flags(load_model_args("qwen4-35B-A3B"))
+    assert flags["--custom-model-provider-path"] == (
+        "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider"
+    )
+
+
 def test_qwen4_model_args_follow_the_layer_count():
     assert _flags(load_model_args("qwen4-35B-A3B", nlayers=4))["--num-layers"] == "4"
 

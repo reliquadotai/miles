@@ -4,6 +4,8 @@ from model_args_utils import moe_layer_freq
 def model_args(nlayers: int = 40) -> str:
     return (
         "--spec miles_plugins.models.qwen3_8_next.qwen3_8_next get_qwen3_8_next_spec "
+        # The PLE layers read n-gram ids that only this provider's forward hooks publish.
+        "--custom-model-provider-path miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider "
         "--disable-bias-linear "
         "--qk-layernorm "
         "--group-query-attention "
