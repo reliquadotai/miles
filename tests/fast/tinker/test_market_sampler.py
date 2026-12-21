@@ -199,3 +199,21 @@ async def test_an_unreachable_market_fails_the_sample_at_the_deadline():
     out = await backend.sample(_payload(), None, None)
     assert out["error"].startswith("market unreachable: ConnectError refused")
     assert 60 <= clock[0] < 80
+
+
+@pytest.mark.parametrize("max_tokens, waited", [(3, 60), (32_000, 60 + 4000)])
+async def test_the_deadline_leaves_a_miner_the_time_its_length_needs(max_tokens, waited):
+    clock, deleted = [0.0], []
+
+    def slow(request):
+        if request.method == "GET":
+            clock[0] += 20.0
+            return httpx.Response(200, json={"state": "leased"})
+        if request.method == "DELETE":
+            deleted.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    backend = _market_backend(slow, now=lambda: clock[0], sample_timeout_s=60)
+    out = await backend.sample(_payload(max_tokens=max_tokens), None, None)
+    assert out == {"error": "no miner answered in time"} and len(deleted) == 1
+    assert waited <= clock[0] <= waited + 40
