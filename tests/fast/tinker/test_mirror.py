@@ -52,7 +52,22 @@ class Market:
         return [route for route, _ in self.calls]
 
 
+class Clock:
+    """Time that only passes in ``sleep``."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.t += seconds
+
+
 def _mirror(market: Market, **kw) -> CheckpointMirror:
+    clock = Clock()
+    kw = {"now": clock, "sleep": clock.sleep} | kw
     return CheckpointMirror("http://market/rl/task-1/trainer", "tok", task_id="task-1", http=httpx.AsyncClient(transport=httpx.MockTransport(market)), **kw)
 
 
@@ -108,11 +123,35 @@ async def test_a_market_refusal_fails_the_upload_with_its_code(tmp_path, route, 
     assert raised.value.code == code
 
 
+@pytest.mark.parametrize("route", ["uploads", "commit"])
+async def test_a_market_restart_delays_a_save_and_does_not_fail_it(tmp_path, route):
+    market, clock = Market(), Clock()
+    market.refuse[route] = (503, {"error": "task_down"})
+
+    async def sleep(seconds: float) -> None:
+        clock.t += seconds
+        if clock.t > 90:
+            market.refuse.clear()
+
+    files = _checkpoint(tmp_path)
+    await _mirror(market, now=clock, sleep=sleep).upload("m", "weights", "ckpt", "c1", str(tmp_path), sorted(files), ttl_seconds=None, created_at=1.0)
+    assert len(market.objects) == len(files) and market.routes()[-1] == "commit" and 90 < clock.t < 120
+
+
+async def test_a_refusal_is_not_retried(tmp_path):
+    market = Market()
+    market.refuse["uploads"] = (409, {"error": "closed"})
+    files = _checkpoint(tmp_path)
+    with pytest.raises(MirrorError):
+        await _mirror(market).upload("m", "weights", "ckpt", "c1", str(tmp_path), sorted(files), ttl_seconds=None, created_at=1.0)
+    assert market.routes() == ["uploads"]
+
+
 async def test_an_unreachable_market_fails_the_upload(tmp_path):
     def down(request):
         raise httpx.ConnectError("refused")
 
-    mirror = CheckpointMirror("http://market/rl/task-1/trainer", "tok", task_id="task-1", http=httpx.AsyncClient(transport=httpx.MockTransport(down)))
+    mirror = CheckpointMirror("http://market/rl/task-1/trainer", "tok", task_id="task-1", http=httpx.AsyncClient(transport=httpx.MockTransport(down)), now=(clock := Clock()), sleep=clock.sleep)
     with pytest.raises(MirrorError, match="unreachable"):
         await mirror.upload("m", "weights", "ckpt", "c1", str(tmp_path), [], ttl_seconds=None, created_at=1.0)
 
