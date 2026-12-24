@@ -1,10 +1,15 @@
-"""Qwen3.5 image preprocessing on the gateway (``--tinker-vision``).
+"""Qwen3.5 / Qwen4 image preprocessing on the gateway (``--tinker-vision``).
 
 Each image datum's placeholder runs get the image pad id; its images become
-the processor's pixel values and grids, checked against expected_tokens."""
+the processor's pixel values and grids, checked against expected_tokens. A
+sample prompt gets the same pad ids and its images as data URIs for the miners."""
 
+import base64
+import hashlib
 import io
+import json
 import math
+import os
 
 import numpy as np
 
@@ -30,15 +35,26 @@ class VisionPreprocessor:
 
     @classmethod
     def from_checkpoint(cls, path: str) -> "VisionPreprocessor":
-        from transformers import AutoProcessor
+        """The pad id from the config's ``image_token_id`` (Qwen4's processor is remote code), else the tokenizer."""
+        from transformers import AutoImageProcessor
 
-        processor = AutoProcessor.from_pretrained(path)
-        image_pad_id = processor.tokenizer.convert_tokens_to_ids(IMAGE_PAD_TOKEN)
-        if not isinstance(image_pad_id, int) or image_pad_id == processor.tokenizer.unk_token_id:
-            raise ValueError(f"{path}: the tokenizer has no {IMAGE_PAD_TOKEN} token")
-        return cls(
-            processor.image_processor, image_pad_id=image_pad_id, merge_size=processor.image_processor.merge_size
-        )
+        image_processor = AutoImageProcessor.from_pretrained(path)
+        image_pad_id = _config_image_token_id(path)
+        if image_pad_id is None:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(path)
+            image_pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD_TOKEN)
+            if not isinstance(image_pad_id, int) or image_pad_id == tokenizer.unk_token_id:
+                raise ValueError(f"{path}: the tokenizer has no {IMAGE_PAD_TOKEN} token")
+        return cls(image_processor, image_pad_id=image_pad_id, merge_size=image_processor.merge_size)
+
+    def prompt(self, tokens: list[int], images: list[dict]) -> tuple[list[int], list[str], list[str]]:
+        """A sample prompt: (tokens with the pad id in each run, images as data URIs, their sha256), checked as a
+        datum is, so a miner's engine gets the token counts its processor makes."""
+        tokens, _ = self._prepare(0, {"tokens": tokens, "images": images})
+        uris = [f"data:image/{image['format']};base64,{base64.b64encode(image['data']).decode()}" for image in images]
+        return tokens, uris, image_digests(images)
 
     def attach(self, payload: dict) -> None:
         """Every image datum: pad ids in its runs, ``vision`` inputs; all or nothing."""
@@ -47,7 +63,7 @@ class VisionPreprocessor:
         }
         for index, (tokens, vision) in prepared.items():
             datum = payload["datums"][index]
-            del datum["images"]
+            datum["image_sha256"] = image_digests(datum.pop("images"))
             datum["tokens"] = tokens
             datum["vision"] = vision
 
@@ -80,3 +96,17 @@ class VisionPreprocessor:
             "image_spans": [(image["offset"], image["length"]) for image in images],
         }
         return tokens, vision
+
+
+def image_digests(images: list[dict]) -> list[str]:
+    """What binds a sample to a datum's images: the sha256 of each image's bytes, in order."""
+    return [hashlib.sha256(image["data"]).hexdigest() for image in images]
+
+
+def _config_image_token_id(path: str) -> int | None:
+    try:
+        with open(os.path.join(path, "config.json"), encoding="utf-8") as config:
+            value = json.load(config).get("image_token_id")
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None

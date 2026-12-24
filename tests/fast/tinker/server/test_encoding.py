@@ -270,10 +270,12 @@ class TestImageChunks:
         assert error in payload["validation_error"]
         assert "datums" not in payload
 
-    def test_a_sample_prompt_with_an_image_is_still_refused(self):
+    def test_a_sample_prompt_with_an_image_leaves_its_run_and_part(self):
         sample = {
-            "prompt": {"chunks": [_text([1]), _image(b"PNG", "png", 2)]},
+            "prompt": {"chunks": [_text([1]), _image(b"PNG", "png", 2), _text([7])]},
             "sampling_params": {"max_tokens": 1},
         }
-        with pytest.raises(UserInputError, match="image"):
-            decode_sample_request(sample)
+        decoded = decode_sample_request(sample)
+        assert decoded["prompt_tokens"] == [1, IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER, 7]
+        assert decoded["images"] == [{"offset": 1, "length": 2, "data": b"PNG", "format": "png"}]
+        assert "images" not in decode_sample_request({**sample, "prompt": {"chunks": [_text([1])]}})

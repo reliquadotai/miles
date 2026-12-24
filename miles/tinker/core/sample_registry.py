@@ -56,6 +56,8 @@ class Sample:
     # routing base: the transport text and its sha256; None when the sample has none
     routing: str | None = None
     routing_sha256: str | None = None
+    # sha256 of each image its prompt showed, in order: a datum matches only with the same images there
+    images: tuple[str, ...] = ()
 
 
 @dataclass
@@ -97,7 +99,8 @@ class SampleRegistry:
 
     def register(self, tenant: str, sample_id: str, prompt: Sequence[int], completion: Sequence[int],
                  draw_keys: Sequence[int], meta: dict | None = None, *, temperature: float = 1.0,
-                 routing: str | None = None, routing_sha256: str | None = None) -> None:
+                 routing: str | None = None, routing_sha256: str | None = None,
+                 images: Sequence[str] = ()) -> None:
         if len(draw_keys) != len(completion):
             raise ValueError("one draw key per completion token")
         if not completion:
@@ -107,7 +110,7 @@ class SampleRegistry:
         key = (len(prompt), prefix_hashes(prompt)[-1])
         sample = Sample(sample_id, _exact(prompt), tuple(int(t) for t in completion),
                         tuple(int(k) for k in draw_keys), float(temperature), dict(meta or {}), now,
-                        routing, routing_sha256)
+                        routing, routing_sha256, tuple(images))
         self._index.setdefault(tenant, {}).setdefault(key, []).append(sample)
         self._order.setdefault(tenant, OrderedDict())[sample_id] = key
         self._samples[sample_id] = sample
@@ -149,8 +152,12 @@ class SampleRegistry:
         if sample is not None:
             sample.routing = sample.routing_sha256 = None
 
-    def match(self, tenant: str, tokens: Sequence[int]) -> list[Match]:
-        """The registered samples inside ``tokens`` (the datum's full sequence: model input + last target)."""
+    def match(self, tenant: str, tokens: Sequence[int], images: Sequence[str] = ()) -> list[Match]:
+        """The registered samples inside ``tokens`` (the datum's full sequence: model input + last target).
+
+        ``images``: the datum's image sha256s in order. Equal prompt tokens hold the same image runs, so a sample's
+        images are the datum's first ones."""
+        images = tuple(images)
         index = self._index.get(tenant)
         if not index:
             return []
@@ -168,7 +175,7 @@ class SampleRegistry:
                 if end > len(tokens) or tuple(tokens[n:end]) != sample.completion:
                     continue
                 exact = exact if exact is not None else _exact(tokens[:n])
-                if exact != sample.prompt_exact:
+                if exact != sample.prompt_exact or images[: len(sample.images)] != sample.images:
                     continue
                 # the registered prompt is the datum's prefix tokens[:n]: the sample starts at 0
                 found.append(Match(sample.sample_id, n - 1, len(sample.completion), sample.meta,
@@ -177,11 +184,11 @@ class SampleRegistry:
                 break
         return found
 
-    def draw_inputs(self, tenant: str, tokens: Sequence[int]) -> DrawInputs:
+    def draw_inputs(self, tenant: str, tokens: Sequence[int], images: Sequence[str] = ()) -> DrawInputs:
         """``draw_keys``, ``draw_mask`` and ``draw_temperature`` over the datum's targets (``len(tokens) - 1``),
         and the matches."""
         n_targets = max(len(tokens) - 1, 0)
-        out = DrawInputs([0] * n_targets, [0.0] * n_targets, [1.0] * n_targets, self.match(tenant, tokens))
+        out = DrawInputs([0] * n_targets, [0.0] * n_targets, [1.0] * n_targets, self.match(tenant, tokens, images))
         for m in out.matches:
             sample = self._samples[m.sample_id]
             for i, key in enumerate(sample.draw_keys):

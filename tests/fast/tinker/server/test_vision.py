@@ -107,3 +107,34 @@ def test_the_qwen35_processor_counts_tokens_as_its_grid():
     d = payload["datums"][0]
     assert d["tokens"][1:-1] == [preprocessor.image_pad_id] * count
     assert d["vision"]["pixel_values"].shape[0] == int(np.prod(probe["image_grid_thw"][0]))
+
+
+def test_attach_keeps_the_images_sha256_for_the_sample_registry():
+    import hashlib
+
+    data = png(1, 2)
+    payload = decoded([1, P, P, 4], images=[part(offset=1, length=2, data=data)])
+    vision(pad=99).attach(payload)
+    assert payload["datums"][0]["image_sha256"] == [hashlib.sha256(data).hexdigest()]
+
+
+def test_a_sample_prompt_gets_its_pads_data_uris_and_digests():
+    import base64
+    import hashlib
+
+    data = png(1, 2)
+    tokens, uris, digests = vision(pad=99).prompt([1, P, P, 4], [part(1, 2, data)])
+    assert tokens == [1, 99, 99, 4] and digests == [hashlib.sha256(data).hexdigest()]
+    assert uris == ["data:image/png;base64," + base64.b64encode(data).decode()]
+    with pytest.raises(UserInputError, match="expected_tokens"):
+        vision(pad=99).prompt([1, P, 4], [part(1, 1, data)])
+    with pytest.raises(UserInputError, match="outside"):
+        vision(pad=99).prompt([99, P, P], [part(1, 2, data)])
+
+
+def test_the_pad_id_comes_from_the_checkpoint_config_when_it_names_one(tmp_path):
+    from miles.tinker.server.vision import _config_image_token_id
+
+    assert _config_image_token_id(str(tmp_path)) is None
+    (tmp_path / "config.json").write_text('{"image_token_id": 248056}')
+    assert _config_image_token_id(str(tmp_path)) == 248056

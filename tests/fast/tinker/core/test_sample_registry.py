@@ -92,3 +92,14 @@ def test_each_span_carries_its_sample_temperature():
     reg.register("a", "t2", [1, 2, 3, 4, 9], [5], [21])
     drawn = reg.draw_inputs("a", [1, 2, 3, 4, 9, 5])
     assert drawn.temperature == [1.0, 0.7, 0.7, 1.0, 1.0]
+
+
+def test_an_image_sample_matches_only_a_datum_showing_the_same_images_before_it():
+    reg, _ = _registry()
+    p1, c1 = [1, 9, 9, 2], [3, 4]
+    reg.register("a", "s1", p1, c1, [11, 12], images=["A"])
+    assert [m.sample_id for m in reg.match("a", p1 + c1, ["A"])] == ["s1"]
+    assert [m.sample_id for m in reg.match("a", p1 + c1 + [9, 5], ["A", "B"])] == ["s1"], "a later image is free"
+    assert reg.match("a", p1 + c1, ["B"]) == [] and reg.match("a", p1 + c1) == []
+    reg.register("a", "t1", [1, 2], [3], [7])
+    assert [m.sample_id for m in reg.match("a", [1, 2, 3], ["A"])] == ["t1"], "a text sample needs no images"

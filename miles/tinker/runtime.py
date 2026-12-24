@@ -437,6 +437,8 @@ class MilesBackend:
         if self.router_url is None:
             return {"error": "this gateway runs without inference engines: sample from the exported weights "
                              "(save_weights_for_sampler) with your own engine"}
+        if payload.get("images"):
+            raise UserInputError("image prompts sample through the miner market only (--tinker-market-url)")
         request = self._generate_request(payload, lora_name, lora_path)
         try:
             responses = await asyncio.gather(

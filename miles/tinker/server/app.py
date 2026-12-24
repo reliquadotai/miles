@@ -121,6 +121,20 @@ async def _attach_images(payload: dict, vision: VisionPreprocessor | None) -> di
     return payload
 
 
+async def _sample_images(payload: dict, vision: VisionPreprocessor | None) -> dict:
+    """An image prompt: pad ids in its runs, its images as data URIs for the miners and their sha256 for the
+    sample registry. A text prompt on a vision gateway may not carry the pad id (it would pass for an image)."""
+    images = payload.pop("images", None)
+    if not images:
+        if vision is not None and vision.image_pad_id in payload["prompt_tokens"]:
+            raise UserInputError("the image pad token appears outside an image chunk")
+        return payload
+    if vision is None:
+        raise UserInputError(NO_VISION)
+    tokens, uris, digests = await asyncio.to_thread(vision.prompt, payload["prompt_tokens"], images)
+    return payload | {"prompt_tokens": tokens, "images": uris, "image_sha256": digests}
+
+
 def build_app(
     service: TinkerService,
     *,
@@ -356,7 +370,7 @@ def build_app(
 
     @app.post("/api/v1/asample")
     async def asample(request: Request):
-        payload = decode_sample_request(await request.json())
+        payload = await _sample_images(decode_sample_request(await request.json()), vision)
         request_id, sequence_ids = service.submit_sample(_tenant(request), payload)
         return {"request_id": request_id, "sample_sequence_ids": sequence_ids}
 

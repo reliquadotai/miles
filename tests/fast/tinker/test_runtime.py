@@ -289,9 +289,9 @@ async def test_the_train_data_build_runs_off_the_event_loop(monkeypatch):
 
     from miles.tinker import runtime
 
-    def slow_build(slot_datums):
+    def slow_build(slot_datums, **kwargs):
         time.sleep(0.3)
-        return _build_train_data(slot_datums)
+        return _build_train_data(slot_datums, **kwargs)
 
     monkeypatch.setattr(runtime, "_build_train_data", slow_build)
     backend = MilesBackend(trainer=None, router_url="http://router", lora_layout=None)

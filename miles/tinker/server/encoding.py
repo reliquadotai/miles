@@ -320,19 +320,24 @@ def _dense_from_csr(tensor_data: dict) -> list:
 
 
 def decode_sample_request(payload: dict) -> dict:
+    """Image chunks leave IMAGE_PLACEHOLDER runs and ``images`` parts; the app's vision preprocessor fills them."""
     request = validate_against_sdk(tinker_types.SampleRequest, payload)
     validate_sample_options(request)
-    return {
+    tokens, images = model_input_parts(payload["prompt"])
+    decoded = {
         "model_path": request.model_path,
         "base_model": request.base_model,
         "sampling_session_id": request.sampling_session_id,
         "seq_id": request.seq_id,
         "num_samples": request.num_samples,
-        "prompt_tokens": model_input_tokens(payload["prompt"]),
+        "prompt_tokens": tokens,
         "sampling_params": request.sampling_params.model_dump(),
         "prompt_logprobs": bool(request.prompt_logprobs),
         "topk_prompt_logprobs": request.topk_prompt_logprobs,
     }
+    if images:
+        decoded["images"] = images
+    return decoded
 
 
 # -------- result rendering (JSON; proto_codec renders the binary forms) --------

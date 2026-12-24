@@ -627,3 +627,51 @@ async def test_an_unexpected_attach_error_still_settles_in_seq_order(service):
         assert fb.status_code == 200
         result = await _poll(client, fb.json()["request_id"])
     assert result["category"] == "user" and "shorter" in result["error"]
+
+
+class _PromptVision(_MarkingVision):
+    """A vision gateway's sample side: pad id 9, images as URIs and digests."""
+
+    image_pad_id = 9
+
+    def prompt(self, tokens, images):
+        filled = list(tokens)
+        for image in images:
+            filled[image["offset"] : image["offset"] + image["length"]] = [9] * image["length"]
+        return filled, [f"uri:{image['data'].decode()}" for image in images], ["sha"] * len(images)
+
+
+def _sample_body(chunks) -> dict:
+    return {"model_path": "tinker://m/sampler_weights/s", "num_samples": 1, "prompt": {"chunks": chunks},
+            "sampling_params": {"max_tokens": 4}}
+
+
+async def _asample(service, vision, chunks, monkeypatch):
+    seen = []
+    monkeypatch.setattr(service, "submit_sample", lambda tenant, payload: (seen.append(payload), ("r", ["s"]))[1])
+    async with await _vision_client(service, vision) as client:
+        response = await client.post("/api/v1/asample", json=_sample_body(chunks), headers=_headers())
+    return response, seen
+
+
+async def test_a_vision_gateway_samples_an_image_prompt_with_pads_uris_and_digests(service, monkeypatch):
+    image = {"type": "image", "data": base64.b64encode(b"PNG").decode(), "format": "png", "expected_tokens": 2}
+    chunks = [{"type": "encoded_text", "tokens": [1]}, image, {"type": "encoded_text", "tokens": [4]}]
+    response, (payload,) = await _asample(service, _PromptVision(), chunks, monkeypatch)
+    assert response.status_code == 200
+    assert payload["prompt_tokens"] == [1, 9, 9, 4]
+    assert payload["images"] == ["uri:PNG"] and payload["image_sha256"] == ["sha"]
+
+
+async def test_a_text_prompt_carrying_the_image_pad_is_refused_on_a_vision_gateway(service, monkeypatch):
+    response, seen = await _asample(service, _PromptVision(), [{"type": "encoded_text", "tokens": [1, 9]}],
+                                    monkeypatch)
+    assert response.status_code == 400 and seen == []
+    response, (payload,) = await _asample(service, None, [{"type": "encoded_text", "tokens": [1, 9]}], monkeypatch)
+    assert payload["prompt_tokens"] == [1, 9] and "images" not in payload
+
+
+async def test_a_text_only_gateway_refuses_an_image_prompt(service, monkeypatch):
+    image = {"type": "image", "data": base64.b64encode(b"PNG").decode(), "format": "png", "expected_tokens": 2}
+    response, seen = await _asample(service, None, [image], monkeypatch)
+    assert response.status_code == 400 and "trains no images" in response.text and seen == []

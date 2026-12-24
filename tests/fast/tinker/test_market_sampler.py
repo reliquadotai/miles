@@ -199,3 +199,33 @@ async def test_an_unreachable_market_fails_the_sample_at_the_deadline():
     out = await backend.sample(_payload(), None, None)
     assert out["error"].startswith("market unreachable: ConnectError refused")
     assert 60 <= clock[0] < 80
+
+
+async def test_an_image_sample_reaches_the_miners_with_its_images_and_pays_only_a_datum_with_them(gateway):
+    service, market = gateway
+    payload = _payload() | {"prompt_tokens": [1, 9, 9, 2], "images": ["data:image/png;base64,AA"],
+                            "image_sha256": ["a" * 64]}
+    request_id, _ = service.submit_sample("tenant", payload)
+    await await_settled(service, "tenant", request_id)
+    [job] = market.jobs.values()
+    assert job["images"] == ["data:image/png;base64,AA"]
+
+    model_id = await created_model(service)
+    tokens = [1, 9, 9, 2, 7, 8, 3]
+
+    def datum(digests):
+        return {"tokens": tokens, "target_tokens": tokens[1:], "target_len": 6, "sampling_logprobs": [0.0] * 6,
+                "advantages": [1.0] * 6, "image_sha256": digests, "vision": {}}
+
+    for seq_id, digests, paid in ((1, ["a" * 64], [0, 0, 0, 1, 1, 1]), (2, ["b" * 64], [0] * 6)):
+        rid = service.submit("tenant", "forward_backward",
+                             fb_payload(model_id, seq_id, [datum(digests)], "importance_sampling"))
+        await await_settled(service, "tenant", rid)
+        sent = service.backend.named("forward_backward")[-1]["slot_datums"][0][1]
+        assert sent["draw_mask"] == paid, digests
+
+
+async def test_a_text_sample_sends_no_images():
+    market = Market()
+    await _market_backend(market).sample(_payload(), None, None)
+    assert all("images" not in job for job in market.jobs.values())
