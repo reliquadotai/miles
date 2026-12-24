@@ -32,7 +32,10 @@ MM_KWARGS = (
 
 def check_multimodal_args(args) -> None:
     """Who builds the mRoPE positions and row placement: SGLang's token-space processor or the Tinker gateway."""
-    if not (args.multimodal_token_space_processing or getattr(args, "tinker_vision", False)):
+    if not (
+        args.multimodal_token_space_processing
+        or getattr(args, "tinker_vision", False)  # config-access-exempt: rollout configs carry no tinker_vision
+    ):
         raise ValueError(
             "the Qwen3.5 multimodal model takes its mRoPE positions from SGLang's token-space processor "
             "(--multimodal-token-space-processing) or from the Tinker gateway (--tinker-vision); set one"

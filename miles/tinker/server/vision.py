@@ -41,9 +41,9 @@ class VisionPreprocessor:
         image_processor = AutoImageProcessor.from_pretrained(path)
         image_pad_id = _config_image_token_id(path)
         if image_pad_id is None:
-            from transformers import AutoTokenizer
+            from transformers import AutoProcessor
 
-            tokenizer = AutoTokenizer.from_pretrained(path)
+            tokenizer = AutoProcessor.from_pretrained(path).tokenizer
             image_pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD_TOKEN)
             if not isinstance(image_pad_id, int) or image_pad_id == tokenizer.unk_token_id:
                 raise ValueError(f"{path}: the tokenizer has no {IMAGE_PAD_TOKEN} token")

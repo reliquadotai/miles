@@ -91,7 +91,7 @@ def validate_tinker_args(args):
     for flag, value in (("--save", args.save), ("--save-hf", args.save_hf)):
         assert value is None, f"Tinker does not support {flag}; checkpoints are saved through the Tinker API"
     assert args.tinker_checkpoint_root, "Tinker requires --tinker-checkpoint-root"
-    if getattr(args, "tinker_vision", False):
+    if getattr(args, "tinker_vision", False):  # config-access-exempt: tinker args predate --tinker-vision
         _validate_vision_args(args)
 
 
@@ -102,7 +102,9 @@ def _validate_vision_args(args):
     """Images train on a multimodal provider (Qwen3.5, Qwen4), with tower inputs and positions built by the
     gateway."""
     assert args.megatron_to_hf_mode == "raw", "--tinker-vision needs --megatron-to-hf-mode raw"
-    provider = getattr(args.custom_model_provider_path, "path", args.custom_model_provider_path)
+    provider = getattr(  # config-access-exempt: the provider path is a function config or a plain string
+        args.custom_model_provider_path, "path", args.custom_model_provider_path
+    )
     assert provider is not None and provider.endswith(
         MM_PROVIDER_NAMES
     ), f"--tinker-vision needs --custom-model-provider-path ending in one of {MM_PROVIDER_NAMES}, got {provider}"
