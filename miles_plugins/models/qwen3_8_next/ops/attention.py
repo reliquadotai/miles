@@ -12,6 +12,7 @@ from megatron.core.transformer.module import MegatronModule
 from torch import Tensor
 
 from miles.kernels.attention.qsa import qsa_block_sparse_attention, qsa_sparse_attention
+from miles_plugins.models.qwen3_8_next.ops.indexer_rope import materialized_mrope
 from miles_plugins.models.qwen3_8_next.ops.qsa_indexer import PackedBlockLayout, Qwen38NextQSAIndexer, packed_positions
 
 
@@ -120,7 +121,10 @@ class Qwen38NextAttention(SelfAttention):
             raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
         with torch.no_grad():
             # mRoPE (the multimodal provider sets mrope_section): one rotary row per packed token
-            per_token = getattr(self.config, "mrope_section", None) is not None  # config-access-exempt: text configs
+            mrope_section = getattr(self.config, "mrope_section", None)  # config-access-exempt: text configs
+            per_token = mrope_section is not None
+            if per_token:
+                rotary_pos_emb = materialized_mrope(rotary_pos_emb, mrope_section)
             selection = self.indexer(
                 indexer_states[:, 0], positions, rotary_pos_emb, cu_seqlens=self._qsa_cu_seqlens, per_token=per_token
             )

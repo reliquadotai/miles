@@ -18,3 +18,20 @@ def indexer_rope_rows(
         return positions, block_local * compress_ratio
     rows = torch.arange(positions.numel(), device=positions.device)
     return rows, block_local * compress_ratio if block_first_token is None else block_first_token
+
+
+def materialized_mrope(rotary_pos_emb: Tensor, mrope_section) -> Tensor:
+    """The attention's mRoPE as one row per token, ``[seq, 1, 1, rotary_dim]``.
+
+    Megatron hands the layers either that form or, under fused mRoPE, the raw per-axis frequencies
+    ``[3, 1, seq, rotary_dim / 2]``; the raw form is interleaved here as Megatron's ``_apply_interleaved_mrope`` and
+    HF Qwen4's ``recomposition_frequencies`` do (T everywhere, H at 1::3, W at 2::3 within their sections)."""
+    if rotary_pos_emb.dim() != 4 or rotary_pos_emb.shape[0] != 3 or rotary_pos_emb.shape[2] == 1:
+        return rotary_pos_emb
+    if rotary_pos_emb.shape[1] != 1:
+        raise ValueError(f"packed mRoPE has batch 1, got raw frequencies {tuple(rotary_pos_emb.shape)}")
+    freqs = rotary_pos_emb[0, 0].clone()
+    for axis, offset in ((1, 1), (2, 2)):
+        rows = slice(offset, int(mrope_section[axis]) * 3, 3)
+        freqs[..., rows] = rotary_pos_emb[axis, 0, :, rows]
+    return torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
