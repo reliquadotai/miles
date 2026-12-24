@@ -117,6 +117,12 @@ def _vision_args(**overrides) -> Namespace:
 class TestTinkerVision:
     def test_a_vision_gateway_with_the_mm_provider_in_raw_mode_passes(self) -> None:
         validate_tinker_args(_vision_args())
+        qwen4 = "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"
+        validate_tinker_args(_vision_args(custom_model_provider_path=SimpleNamespace(path=qwen4)))
+        # the text provider of the same family does not merge images
+        text = "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider"
+        with pytest.raises(AssertionError, match="get_qwen3_8_next_mm_model_provider"):
+            validate_tinker_args(_vision_args(custom_model_provider_path=SimpleNamespace(path=text)))
 
     @pytest.mark.parametrize(
         "override, message",

@@ -67,3 +67,59 @@ def get_qwen3_8_next_model_provider(
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
     _install_ple_context_hooks(model)
     return model
+
+
+def get_qwen3_8_next_mm_model_provider(
+    pre_process: bool = True, post_process: bool = True, vp_stage=None, *, args: "TrainerConfig"
+):
+    """Qwen4 with images: this family's spec and PLE hooks, mRoPE from the HF config's sections, and the frozen
+    vision tower (Qwen4's tower is Qwen3.5's, ``qwen3_5.vision``) merging its rows into the embedding.
+
+    Launch with ``--custom-model-provider-path
+    miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider`` and ``--tinker-vision``.
+    The PLE n-gram ids hash the image pad ids, as the HF model and the miners' engines do. Text samples get
+    positions equal on the three axes, which is plain RoPE.
+    """
+    from megatron.training.arguments import core_transformer_config_from_args
+
+    from miles.utils.hf_utils.config import load_hf_config
+    from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_args, check_multimodal_setup, wire_mm_towers
+    from miles_plugins.models.qwen3_5.model import _get_text_config
+    from miles_plugins.models.qwen3_8_next.qwen3_8_next import get_qwen3_8_next_spec
+
+    check_multimodal_args(args)
+    backend = args.backend
+    if backend.mtp_num_layers:
+        raise ValueError("the Qwen4 multimodal model is built without MTP layers")
+    if backend.overlap_moe_expert_parallel_comm:
+        raise ValueError("the Qwen4 multimodal model merges media in forward, which the 1F1B schedule plan skips")
+    if backend.fp8_param_gather:
+        raise ValueError("the Qwen4 multimodal model does not support --fp8-param-gather")
+    if getattr(backend, "context_parallel_size", 1) > 1:  # config-access-exempt: older backends omit CP
+        # the QSA indexer reads each token's mRoPE row by its index in the whole packed sequence
+        raise ValueError("the Qwen4 multimodal model runs without context parallelism")
+
+    config = core_transformer_config_from_args(backend)
+    rope_parameters = _get_text_config(load_hf_config(args.hf_checkpoint)).rope_parameters
+    config.mrope_section = list(rope_parameters["mrope_section"])
+    config.mrope_interleaved = bool(rope_parameters.get("mrope_interleaved", False))
+    check_multimodal_setup(config, args.sglang)
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_qwen3_8_next_spec(args, config, vp_stage),
+        vocab_size=backend.padded_vocab_size,
+        max_sequence_length=backend.max_position_embeddings,
+        pre_process=pre_process,
+        post_process=post_process,
+        fp16_lm_cross_entropy=backend.fp16_lm_cross_entropy,
+        parallel_output=True,
+        share_embeddings_and_output_weights=not backend.untie_embeddings_and_output_weights,
+        position_embedding_type="mrope",
+        rotary_percent=backend.rotary_percent,
+        rotary_base=backend.rotary_base,
+        rope_scaling=backend.use_rope_scaling,
+        vp_stage=vp_stage,
+    )
+    _install_ple_context_hooks(model)
+    wire_mm_towers(model, args.hf_checkpoint)
+    return model

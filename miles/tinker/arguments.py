@@ -95,16 +95,17 @@ def validate_tinker_args(args):
         _validate_vision_args(args)
 
 
-MM_PROVIDER_NAME = "qwen3_5_mm_model_provider"
+MM_PROVIDER_NAMES = ("qwen3_5_mm_model_provider", "get_qwen3_8_next_mm_model_provider")
 
 
 def _validate_vision_args(args):
-    """Images train on the Qwen3.5 mm provider, with tower inputs and positions built by the gateway."""
+    """Images train on a multimodal provider (Qwen3.5, Qwen4), with tower inputs and positions built by the
+    gateway."""
     assert args.megatron_to_hf_mode == "raw", "--tinker-vision needs --megatron-to-hf-mode raw"
     provider = getattr(args.custom_model_provider_path, "path", args.custom_model_provider_path)
     assert provider is not None and provider.endswith(
-        MM_PROVIDER_NAME
-    ), f"--tinker-vision needs --custom-model-provider-path ...{MM_PROVIDER_NAME}, got {provider}"
+        MM_PROVIDER_NAMES
+    ), f"--tinker-vision needs --custom-model-provider-path ending in one of {MM_PROVIDER_NAMES}, got {provider}"
     assert args.qkv_format == "thd", "--tinker-vision packs mRoPE positions per sample: use --qkv-format thd"
     assert (
         not args.multimodal_token_space_processing

@@ -58,3 +58,18 @@ def test_matches_hf_get_rope_index_on_separated_images():
     )
     ours = mrope_positions(sum(runs), spans, grids, 2)
     assert torch.equal(ours, hf_positions[:, 0].T)
+
+
+def test_matches_hf_qwen4_get_rope_index_on_separated_images():
+    hf = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    grids = [[1, 4, 6], [1, 8, 4]]
+    runs = [3, 1 * 2 * 3, 2, 1 * 4 * 2, 5]
+    kinds = [0, 1, 0, 1, 0]
+    token_types = torch.tensor([[kind for kind, run in zip(kinds, runs, strict=True) for _ in range(run)]])
+    spans = [(3, 6), (11, 8)]
+    model = SimpleNamespace(config=SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2)))
+    model.get_vision_position_ids = partial(hf.Qwen4MoeModel.get_vision_position_ids, model)
+    hf_positions, _ = hf.Qwen4MoeModel.get_rope_index(
+        model, torch.zeros_like(token_types), token_types, torch.tensor(grids)
+    )
+    assert torch.equal(mrope_positions(sum(runs), spans, grids, 2), hf_positions[:, 0].T)

@@ -119,7 +119,11 @@ class Qwen38NextAttention(SelfAttention):
         if rotary_pos_emb is None:
             raise RuntimeError("the QSA indexer reuses the attention RoPE, but no rotary_pos_emb was passed")
         with torch.no_grad():
-            selection = self.indexer(indexer_states[:, 0], positions, rotary_pos_emb, cu_seqlens=self._qsa_cu_seqlens)
+            # mRoPE (the multimodal provider sets mrope_section): one rotary row per packed token
+            per_token = getattr(self.config, "mrope_section", None) is not None  # config-access-exempt: text configs
+            selection = self.indexer(
+                indexer_states[:, 0], positions, rotary_pos_emb, cu_seqlens=self._qsa_cu_seqlens, per_token=per_token
+            )
             seq_start = torch.arange(seq, device=positions.device) - positions
             r = self.compress_ratio
             tail_in_seq = (positions + 1) // r * r
