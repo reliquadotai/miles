@@ -10,10 +10,20 @@ HF_SUBDIR = "hf"  # miles.backends.megatron_utils.full_training.actor.HF_SUBDIR 
 
 class FullTrainingBackend(MilesBackend):
     def __init__(
-        self, trainer, router_url: str | None, *, inference_controller, base_checkpoint: str, dp_size: int = 1
+        self,
+        trainer,
+        router_url: str | None,
+        *,
+        inference_controller,
+        base_checkpoint: str,
+        dp_size: int = 1,
+        vision: bool = False,
+        merge_size: int = 2,
     ):
         """``inference_controller`` None: a training-only gateway (no engines); sampling is refused."""
-        super().__init__(trainer, router_url, None, dp_size, full_training=True)
+        super().__init__(
+            trainer, router_url, None, dp_size, full_training=True, vision=vision, merge_size=merge_size
+        )
         self.inference_controller = inference_controller
         self.base_checkpoint = base_checkpoint
         self._sampling_lock = asyncio.Lock()

@@ -125,6 +125,15 @@ class DataConfig(BaseConfig):
             )
         ),
     ] = False
+    tinker_vision: A[
+        bool,
+        Arg(
+            help=(
+                "Accept Tinker image chunks: Qwen3.5 image processor on the gateway, positions from image grids "
+                "(needs the mm provider, raw mode)"
+            )
+        ),
+    ] = False
     trainer_mm_processor_worker_num: A[
         int,
         Arg(

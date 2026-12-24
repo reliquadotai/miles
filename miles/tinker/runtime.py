@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TextIO
 
 import httpx
+import torch
 
 from miles.backends.training_utils.checkpoint.adapter.commit import TENANT_FILENAME
 from miles.backends.training_utils.checkpoint.adapter.commit import OwnershipError as AdapterOwnershipError
@@ -35,6 +36,7 @@ from miles.tinker.core.types import OwnershipError, UserInputError
 from miles.tinker.routing import build_routing
 from miles.tinker.core.utils import PRE_COMMIT_META_FILENAME, list_checkpoint_files
 from miles.tinker.server.encoding import EXTRA_OUTPUTS
+from miles.tinker.vision_positions import mrope_positions
 from miles.utils import object_store
 from miles.utils.http_utils import post
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE, HfLoraTargets
@@ -72,9 +74,13 @@ def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
     return slot_datums + [(slot, filler)] * (dp_size - remainder)
 
 
-def _build_train_data(slot_datums: list) -> dict:
-    """Miles response_lengths select label positions here, including prompt targets."""
+def _build_train_data(slot_datums: list, *, vision: bool = False, merge_size: int = 2) -> dict:
+    """Miles response_lengths select label positions here, including prompt targets.
+
+    ``vision``: every sample gets its mRoPE positions; image samples their tower inputs."""
     datums = [datum for _, datum in slot_datums]
+    if not vision and any("vision" in datum for datum in datums):
+        raise UserInputError("this gateway trains no images (start it with --tinker-vision)")
     train_data = {
         "tokens": [datum["tokens"] for datum in datums],
         "target_tokens": [datum["target_tokens"] for datum in datums],
@@ -95,7 +101,35 @@ def _build_train_data(slot_datums: list) -> dict:
             built[id(v)] if id(v) in built else built.setdefault(id(v), build_routing(v))
             for v in train_data["rollout_routed_experts"]
         ]
+    if vision:
+        _add_vision_inputs(train_data, datums, merge_size)
     return train_data
+
+
+def _add_vision_inputs(train_data: dict, datums: list[dict], merge_size: int) -> None:
+    """The Qwen3.5 mm provider's inputs (raw mode): tower rows, their token positions, and mRoPE positions."""
+    positions, multimodal = [], []
+    for datum in datums:
+        vision = datum.get("vision")
+        spans = vision["image_spans"] if vision else []
+        grids = vision["image_grid_thw"] if vision else []
+        positions.append(mrope_positions(len(datum["tokens"]), spans, grids, merge_size))
+        if vision is None:
+            multimodal.append(None)
+            continue
+        multimodal.append(
+            {
+                "pixel_values": torch.as_tensor(vision["pixel_values"], dtype=torch.float32),
+                "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+                "mm_image_positions": torch.cat(
+                    [torch.arange(offset, offset + length, dtype=torch.long) for offset, length in spans]
+                ),
+            }
+        )
+    train_data["mrope_position_ids"] = positions
+    # a text-only batch sends no tower inputs at all
+    if any(entry is not None for entry in multimodal):
+        train_data["multimodal_train_inputs"] = multimodal
 
 
 def commit_adapter(root: str, name: str, written: UncommittedAdapterDir, overwrite: bool) -> None:
@@ -237,13 +271,16 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 class MilesBackend:
     def __init__(
         self, trainer, router_url: str | None, lora_layout: HfLoraTargets | None = None, dp_size: int = 1, *,
-        full_training: bool = False,
+        full_training: bool = False, vision: bool = False, merge_size: int = 2,
     ) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
         self.full_training = full_training
+        # Qwen3.5 image datums (--tinker-vision); merge_size is the image processor's
+        self.vision = vision
+        self.merge_size = merge_size
         # reliquary_gate verdicts since each slot's last optim_step: groups are judged and backed out there
         self.gate_window = GateWindow()
 
@@ -275,7 +312,10 @@ class MilesBackend:
         self, method: str, batch_id: int, slot_datums: list, loss_fn: str, loss_fn_config: dict
     ) -> list[dict] | dict:
         # off the event loop: the routing decode (zlib, sort, sha256, int32 fill) is CPU work
-        train_data = await asyncio.to_thread(_build_train_data, _pad_to_dp_multiple(slot_datums, self.dp_size))
+        train_data = await asyncio.to_thread(
+            _build_train_data, _pad_to_dp_multiple(slot_datums, self.dp_size), vision=self.vision,
+            merge_size=self.merge_size,
+        )
         if self.full_training:
             if any(slot != 0 for slot, _ in slot_datums):
                 raise UserInputError("full training has one model in slot zero")

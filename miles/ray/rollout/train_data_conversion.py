@@ -57,6 +57,8 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "rollout_ids": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
     "multimodal_train_inputs": ValueSpec(codec="ragged_tensor_dict"),
+    # per sample [num_tokens, 3] long tensors (Tinker vision); "auto" pickles them whole
+    "mrope_position_ids": ValueSpec(codec="auto"),
     "multimodal_inputs": ValueSpec(codec="msgpack_ragged"),
     "prompt": ValueSpec(codec="msgpack_ragged"),
     "metadata": ValueSpec(codec="msgpack_ragged"),
@@ -512,6 +514,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
         for key in [
             "tokens",
             "multimodal_train_inputs",
+            "mrope_position_ids",
             "multimodal_inputs",
             "response_lengths",
             "rewards",
