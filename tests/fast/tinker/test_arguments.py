@@ -1,4 +1,5 @@
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -97,3 +98,48 @@ class TestTinkerRoutingShapeMatchesTheModel:
     def test_a_shape_unlike_the_hf_config_is_refused(self, tmp_path, routing, field) -> None:
         with pytest.raises(ValueError, match=field):
             configure_tinker_args(self._args(tmp_path, routing))
+
+
+MM_PROVIDER = "miles_plugins.models.qwen3_5.qwen3_5_mm_model_provider"
+
+
+def _vision_args(**overrides) -> Namespace:
+    values = dict(
+        tinker_vision=True,
+        megatron_to_hf_mode="raw",
+        custom_model_provider_path=SimpleNamespace(path=MM_PROVIDER),
+        qkv_format="thd",
+        multimodal_token_space_processing=False,
+    )
+    return _tinker_args(**(values | overrides))
+
+
+class TestTinkerVision:
+    def test_a_vision_gateway_with_the_mm_provider_in_raw_mode_passes(self) -> None:
+        validate_tinker_args(_vision_args())
+        qwen4 = "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider"
+        validate_tinker_args(_vision_args(custom_model_provider_path=SimpleNamespace(path=qwen4)))
+        # the text provider of the same family does not merge images
+        text = "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_model_provider"
+        with pytest.raises(AssertionError, match="get_qwen3_8_next_mm_model_provider"):
+            validate_tinker_args(_vision_args(custom_model_provider_path=SimpleNamespace(path=text)))
+
+    @pytest.mark.parametrize(
+        "override, message",
+        [
+            ({"megatron_to_hf_mode": "bridge"}, "--megatron-to-hf-mode raw"),
+            ({"custom_model_provider_path": None}, "qwen3_5_mm_model_provider"),
+            ({"custom_model_provider_path": SimpleNamespace(path="m.other_provider")}, "qwen3_5_mm_model_provider"),
+            ({"qkv_format": "bshd"}, "--qkv-format thd"),
+        ],
+    )
+    def test_tinker_vision_needs_raw_mode_and_the_mm_provider(self, override, message) -> None:
+        with pytest.raises(AssertionError, match=message):
+            validate_tinker_args(_vision_args(**override))
+
+    def test_tinker_vision_excludes_token_space_processing(self) -> None:
+        with pytest.raises(AssertionError, match="--multimodal-token-space-processing"):
+            validate_tinker_args(_vision_args(multimodal_token_space_processing=True))
+
+    def test_a_text_gateway_needs_none_of_it(self) -> None:
+        validate_tinker_args(_vision_args(tinker_vision=False, megatron_to_hf_mode="bridge", qkv_format="bshd"))

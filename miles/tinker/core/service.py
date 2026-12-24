@@ -442,7 +442,7 @@ class TinkerService:
         if self.samples is None or payload.get("loss_fn") not in VERIFIED_LOSS_FNS:
             return
         for datum in payload["datums"]:
-            drawn = self.samples.draw_inputs(tenant, datum["tokens"])
+            drawn = self.samples.draw_inputs(tenant, datum["tokens"], datum.get("image_sha256", ()))
             datum["draw_keys"], datum["draw_mask"] = drawn.keys, drawn.mask
             datum["draw_temperature"] = drawn.temperature
             datum["sample_matches"] = drawn.matches
@@ -457,7 +457,7 @@ class TinkerService:
             tokens = datum["tokens"]
             matches = datum.get("sample_matches")
             if matches is None:
-                matches = self.samples.match(tenant, tokens)
+                matches = self.samples.match(tenant, tokens, datum.get("image_sha256", ()))
             datum["rollout_routed_experts"] = self.routing.pending(self.samples, matches, len(tokens) - 1)
 
     def _record_sample_verdicts(self, refs, outputs) -> None:
@@ -1292,7 +1292,8 @@ class TinkerService:
         self.samples.register(tenant, sequence_id, payload["prompt_tokens"], sequence["tokens"], keys,
                               sequence.pop("draw_meta", None),
                               temperature=1.0 if temperature is None else float(temperature),
-                              routing=routing, routing_sha256=routing_sha256)
+                              routing=routing, routing_sha256=routing_sha256,
+                              images=payload.get("image_sha256", ()))
 
     def cancel(self, tenant: str, request_id: str) -> None:
         """Cancel an in-flight sampling future; training commands have no

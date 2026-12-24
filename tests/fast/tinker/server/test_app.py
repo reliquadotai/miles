@@ -1,12 +1,14 @@
 """HTTP responses preserve the SDK conversation and retry/error contract."""
 
 import asyncio
+import base64
 import json
 
 import httpx
 import pytest
 from tests.fast.tinker.harness import ADAM
 
+from miles.tinker.core.types import UserInputError
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import TINKER_SDK_VERSION
 
@@ -526,3 +528,150 @@ async def test_weights_info_fetches_first(fresh_gateway):
     reply = await fresh_gateway.post("/api/v1/weights_info", json={"tinker_path": RESTORED_PATH}, headers=_headers())
     assert reply.status_code == 200, reply.text
     assert reply.json()["lora_rank"] == 32
+
+
+def _image_fb_body(model_id: str, seq_id: int) -> dict:
+    image = {"type": "image", "data": base64.b64encode(b"PNG").decode(), "format": "png", "expected_tokens": 2}
+    chunks = [{"type": "encoded_text", "tokens": [1]}, image, {"type": "encoded_text", "tokens": [4]}]
+    return {
+        "model_id": model_id,
+        "seq_id": seq_id,
+        "forward_backward_input": {
+            "data": [
+                {
+                    "model_input": {"chunks": chunks},
+                    "loss_fn_inputs": {"target_tokens": [5, 5, 4, 6], "weights": [1.0] * 4},
+                }
+            ],
+            "loss_fn": "cross_entropy",
+        },
+    }
+
+
+class _MarkingVision:
+    """Stands in for VisionPreprocessor: pads with 9, or refuses."""
+
+    def __init__(self, error: str | None = None):
+        self.error = error
+
+    def attach(self, payload: dict) -> None:
+        if self.error:
+            raise UserInputError(self.error)
+        for datum in payload["datums"]:
+            for image in datum.pop("images", []):
+                datum["tokens"][image["offset"] : image["offset"] + image["length"]] = [9] * image["length"]
+                datum["vision"] = {"image_spans": [(image["offset"], image["length"])]}
+
+
+async def _vision_client(service, vision):
+    transport = httpx.ASGITransport(app=build_app(service, vision=vision))
+    return httpx.AsyncClient(transport=transport, base_url="http://gateway")
+
+
+async def _created(client) -> str:
+    created = (await client.post("/api/v1/create_model", json=await _model_body(client), headers=_headers())).json()
+    assert (await _poll(client, created["request_id"]))["type"] == "create_model"
+    return created["model_id"]
+
+
+async def test_a_text_only_gateway_refuses_image_datums(client):
+    model_id = await _created(client)
+    fb = (await client.post("/api/v1/forward_backward", json=_image_fb_body(model_id, 1), headers=_headers())).json()
+    result = await _poll(client, fb["request_id"])
+    assert result["category"] == "user" and "this gateway trains no images" in result["error"]
+    assert client.service.backend.named("forward_backward") == []
+
+
+async def test_a_vision_gateway_attaches_before_submit(service):
+    async with await _vision_client(service, _MarkingVision()) as client:
+        model_id = await _created(client)
+        fb = await client.post("/api/v1/forward_backward", json=_image_fb_body(model_id, 1), headers=_headers())
+        result = await _poll(client, fb.json()["request_id"])
+    assert result.get("type") == "forward_backward", result
+    (call,) = service.backend.named("forward_backward")
+    ((_, datum),) = call["slot_datums"]
+    assert datum["tokens"] == [1, 9, 9, 4, 6] and datum["vision"] == {"image_spans": [(1, 2)]}
+
+
+async def test_a_proto_body_with_a_bad_image_keeps_the_queue_envelope(service):
+    from tinker import types
+    from tinker.proto.request_conv import forward_backward_request_to_proto
+
+    chunks = [types.EncodedTextChunk(tokens=[1]), types.ImageChunk(data=b"PNG", format="png", expected_tokens=2)]
+    datum = types.Datum(model_input=types.ModelInput(chunks=chunks), loss_fn_inputs={"target_tokens": [5, 5, 6]})
+    async with await _vision_client(service, _MarkingVision("datum 0: image 0 does not decode")) as client:
+        model_id = await _created(client)
+        request = types.ForwardBackwardRequest(
+            model_id=model_id,
+            seq_id=1,
+            forward_backward_input=types.ForwardBackwardInput(data=[datum], loss_fn="cross_entropy"),
+        )
+        body = forward_backward_request_to_proto(request).SerializeToString()
+        headers = _headers() | {"content-type": "application/x-protobuf"}
+        fb = await client.post("/api/v1/forward_backward", content=body, headers=headers)
+        assert fb.status_code == 200 and fb.json()["model_id"] == model_id
+        result = await _poll(client, fb.json()["request_id"])
+    assert result["category"] == "user" and "does not decode" in result["error"]
+    assert service.backend.named("forward_backward") == []
+
+
+class _BrokenVision:
+    def attach(self, payload: dict) -> None:
+        raise ValueError("zip() argument 2 is shorter than argument 1")
+
+
+async def test_an_unexpected_attach_error_still_settles_in_seq_order(service):
+    async with await _vision_client(service, _BrokenVision()) as client:
+        model_id = await _created(client)
+        fb = await client.post("/api/v1/forward_backward", json=_image_fb_body(model_id, 1), headers=_headers())
+        assert fb.status_code == 200
+        result = await _poll(client, fb.json()["request_id"])
+    assert result["category"] == "user" and "shorter" in result["error"]
+
+
+class _PromptVision(_MarkingVision):
+    """A vision gateway's sample side: pad id 9, images as URIs and digests."""
+
+    image_pad_id = 9
+
+    def prompt(self, tokens, images):
+        filled = list(tokens)
+        for image in images:
+            filled[image["offset"] : image["offset"] + image["length"]] = [9] * image["length"]
+        return filled, [f"uri:{image['data'].decode()}" for image in images], ["sha"] * len(images)
+
+
+def _sample_body(chunks) -> dict:
+    return {"model_path": "tinker://m/sampler_weights/s", "num_samples": 1, "prompt": {"chunks": chunks},
+            "sampling_params": {"max_tokens": 4}}
+
+
+async def _asample(service, vision, chunks, monkeypatch):
+    seen = []
+    monkeypatch.setattr(service, "submit_sample", lambda tenant, payload: (seen.append(payload), ("r", ["s"]))[1])
+    async with await _vision_client(service, vision) as client:
+        response = await client.post("/api/v1/asample", json=_sample_body(chunks), headers=_headers())
+    return response, seen
+
+
+async def test_a_vision_gateway_samples_an_image_prompt_with_pads_uris_and_digests(service, monkeypatch):
+    image = {"type": "image", "data": base64.b64encode(b"PNG").decode(), "format": "png", "expected_tokens": 2}
+    chunks = [{"type": "encoded_text", "tokens": [1]}, image, {"type": "encoded_text", "tokens": [4]}]
+    response, (payload,) = await _asample(service, _PromptVision(), chunks, monkeypatch)
+    assert response.status_code == 200
+    assert payload["prompt_tokens"] == [1, 9, 9, 4]
+    assert payload["images"] == ["uri:PNG"] and payload["image_sha256"] == ["sha"]
+
+
+async def test_a_text_prompt_carrying_the_image_pad_is_refused_on_a_vision_gateway(service, monkeypatch):
+    response, seen = await _asample(service, _PromptVision(), [{"type": "encoded_text", "tokens": [1, 9]}],
+                                    monkeypatch)
+    assert response.status_code == 400 and seen == []
+    response, (payload,) = await _asample(service, None, [{"type": "encoded_text", "tokens": [1, 9]}], monkeypatch)
+    assert payload["prompt_tokens"] == [1, 9] and "images" not in payload
+
+
+async def test_a_text_only_gateway_refuses_an_image_prompt(service, monkeypatch):
+    image = {"type": "image", "data": base64.b64encode(b"PNG").decode(), "format": "png", "expected_tokens": 2}
+    response, seen = await _asample(service, None, [image], monkeypatch)
+    assert response.status_code == 400 and "trains no images" in response.text and seen == []

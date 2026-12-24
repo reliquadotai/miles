@@ -132,26 +132,14 @@ def qwen3_5_mm_model_provider(
 
     A separate entry point instead of a CLI switch: launch with
     ``--custom-model-provider-path miles_plugins.models.qwen3_5.qwen3_5_mm_model_provider`` and
-    ``--multimodal-token-space-processing``. The text parameters keep this module's names, so checkpoints,
-    conversion and weight sync are the text model's; the tower is loaded from the HF checkpoint by
-    ``mm_towers`` and never trained; every weight sync re-sends it from the checkpoint.
+    ``--multimodal-token-space-processing`` (or ``--tinker-vision`` on a Tinker gateway). The text parameters
+    keep this module's names, so checkpoints, conversion and weight sync are the text model's; the tower is
+    loaded from the HF checkpoint by ``mm_towers`` and never trained; every weight sync re-sends it from the
+    checkpoint.
     """
-    from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_setup, wire_mm_towers
+    from miles_plugins.models.qwen3_5.mm_towers import check_multimodal_args, check_multimodal_setup, wire_mm_towers
 
-    if not args.multimodal_token_space_processing:
-        raise ValueError(
-            "the Qwen3.5 multimodal model takes its mRoPE positions from SGLang's token-space processor; "
-            "set --multimodal-token-space-processing"
-        )
-    if args.qkv_format != "thd" or args.allgather_cp:
-        raise ValueError(
-            "the Qwen3.5 multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
-        )
-    if args.megatron_to_hf_mode != "raw":
-        raise ValueError(
-            "the Qwen3.5 multimodal model takes its media row placement and mRoPE positions from the trainer, "
-            "which builds them under --megatron-to-hf-mode raw only"
-        )
+    check_multimodal_args(args)
     backend = args.backend
     if backend.mtp_num_layers:
         raise ValueError("the Qwen3.5 multimodal model is built without MTP layers")

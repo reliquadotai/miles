@@ -3,6 +3,8 @@
 Datums encode input x and explicit target labels t as x + [t[-1]],
 so each output scores logprob(t[i] | x[0..i])."""
 
+import base64
+import binascii
 import math
 from typing import Literal
 
@@ -176,11 +178,13 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
     if op == "forward_backward":
         fb_input = payload["forward_backward_input"]
         datums = [
-            (model_input_tokens(datum["model_input"]), _decode_inputs(datum["loss_fn_inputs"]))
+            (*model_input_parts(datum["model_input"]), _decode_inputs(datum["loss_fn_inputs"]))
             for datum in fb_input["data"]
         ]
         decoded |= {
-            "datums": [build_datum(tokens, inputs, i) for i, (tokens, inputs) in enumerate(datums)],
+            "datums": [
+                build_datum(tokens, inputs, i, images) for i, (tokens, images, inputs) in enumerate(datums)
+            ],
             "loss_fn": fb_input["loss_fn"],
             "loss_fn_config": fb_input.get("loss_fn_config") or {},
         }
@@ -212,6 +216,7 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
 
 
 def model_input_tokens(model_input: dict) -> list[int]:
+    """Text-only model input (sampling): any other chunk is refused."""
     tokens: list[int] = []
     for chunk in model_input["chunks"]:
         if chunk.get("type") != "encoded_text":
@@ -220,7 +225,46 @@ def model_input_tokens(model_input: dict) -> list[int]:
     return tokens
 
 
-def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) -> dict:
+# token slot an image fills until the vision preprocessor writes the image pad id there
+IMAGE_PLACEHOLDER = -1
+IMAGE_FORMATS = ("png", "jpeg")
+
+
+def model_input_parts(model_input: dict) -> tuple[list[int], list[dict]]:
+    """Text and image chunks -> tokens with IMAGE_PLACEHOLDER runs, and the images in order."""
+    tokens: list[int] = []
+    images: list[dict] = []
+    for chunk in model_input["chunks"]:
+        kind = chunk.get("type")
+        if kind == "encoded_text":
+            tokens.extend(chunk["tokens"])
+        elif kind == "image":
+            try:
+                data = base64.b64decode(chunk.get("data") or "", validate=True)
+            except (binascii.Error, TypeError):
+                raise UserInputError(f"image {len(images)}: data is not base64") from None
+            append_image(tokens, images, data, chunk.get("format"), chunk.get("expected_tokens"))
+        else:
+            raise UserInputError(f"unsupported model_input chunk type: {kind}")
+    return tokens, images
+
+
+def append_image(tokens: list[int], images: list[dict], data: bytes, fmt, expected_tokens) -> None:
+    """One image chunk: a placeholder run of expected_tokens slots and its part."""
+    index = len(images)
+    if fmt not in IMAGE_FORMATS:
+        raise UserInputError(f"image {index}: format {fmt!r} is not one of {IMAGE_FORMATS}")
+    if isinstance(expected_tokens, bool) or not isinstance(expected_tokens, int) or expected_tokens <= 0:
+        raise UserInputError(
+            f"image {index}: expected_tokens must be the image's token count (> 0), got {expected_tokens!r}"
+        )
+    images.append({"offset": len(tokens), "length": expected_tokens, "data": data, "format": fmt})
+    tokens.extend([IMAGE_PLACEHOLDER] * expected_tokens)
+
+
+def build_datum(
+    input_tokens: list[int], inputs: dict[str, list], index: int, images: list[dict] | None = None
+) -> dict:
     """One decoded datum (token list + loss_fn_inputs lists) -> internal datum."""
     unknown = set(inputs) - set(LOSS_INPUT_KEYS) - {"target_tokens"}
     if unknown:
@@ -236,6 +280,8 @@ def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) ->
             f"datum {index}: target_tokens length {len(targets)} != model_input length {len(input_tokens)}"
         )
     datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
+    if images:
+        datum["images"] = images
     for wire_key, datum_key in LOSS_INPUT_KEYS.items():
         if wire_key in inputs:
             # integer inputs are kept as sent: validation refuses a float key (its low bits are already lost)
@@ -274,19 +320,24 @@ def _dense_from_csr(tensor_data: dict) -> list:
 
 
 def decode_sample_request(payload: dict) -> dict:
+    """Image chunks leave IMAGE_PLACEHOLDER runs and ``images`` parts; the app's vision preprocessor fills them."""
     request = validate_against_sdk(tinker_types.SampleRequest, payload)
     validate_sample_options(request)
-    return {
+    tokens, images = model_input_parts(payload["prompt"])
+    decoded = {
         "model_path": request.model_path,
         "base_model": request.base_model,
         "sampling_session_id": request.sampling_session_id,
         "seq_id": request.seq_id,
         "num_samples": request.num_samples,
-        "prompt_tokens": model_input_tokens(payload["prompt"]),
+        "prompt_tokens": tokens,
         "sampling_params": request.sampling_params.model_dump(),
         "prompt_logprobs": bool(request.prompt_logprobs),
         "topk_prompt_logprobs": request.topk_prompt_logprobs,
     }
+    if images:
+        decoded["images"] = images
+    return decoded
 
 
 # -------- result rendering (JSON; proto_codec renders the binary forms) --------

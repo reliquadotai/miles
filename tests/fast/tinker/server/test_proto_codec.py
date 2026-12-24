@@ -129,3 +129,50 @@ def test_content_errors_preserve_the_model_queue_envelope(forward_only, invalid)
     assert op == ("forward_only" if forward_only else "forward_backward")
     assert decoded["model_id"] == "model-x" and decoded["seq_id"] == 7
     assert decoded["validation_error"]
+
+
+def _image_request(image: "types.ImageChunk") -> tuple[bytes, dict]:
+    chunks = [types.EncodedTextChunk(tokens=[1, 2]), image, types.EncodedTextChunk(tokens=[4])]
+    datum = types.Datum(model_input=types.ModelInput(chunks=chunks), loss_fn_inputs={"target_tokens": 6 * [7]})
+    request = types.ForwardBackwardRequest(
+        model_id="model-x",
+        seq_id=7,
+        forward_backward_input=types.ForwardBackwardInput(data=[datum], loss_fn="cross_entropy"),
+    )
+    json_chunks = [
+        {"type": "encoded_text", "tokens": [1, 2]},
+        image.model_dump(mode="json"),
+        {"type": "encoded_text", "tokens": [4]},
+    ]
+    json_datum = {"model_input": {"chunks": json_chunks}, "loss_fn_inputs": {"target_tokens": 6 * [7]}}
+    json_body = {
+        "model_id": "model-x",
+        "seq_id": 7,
+        "forward_backward_input": {"data": [json_datum], "loss_fn": "cross_entropy"},
+    }
+    return forward_backward_request_to_proto(request).SerializeToString(), json_body
+
+
+def test_an_sdk_proto_image_chunk_decodes_like_json():
+    proto_body, json_body = _image_request(types.ImageChunk(data=b"PNG", format="png", expected_tokens=3))
+    _, proto_decoded = decode_forward_backward_request(proto_body)
+    _, json_decoded = decode_command("forward_backward", json_body)
+    assert proto_decoded["datums"] == json_decoded["datums"]
+    assert proto_decoded["datums"][0]["images"] == [{"offset": 2, "length": 3, "data": b"PNG", "format": "png"}]
+
+
+def test_a_proto_image_without_expected_tokens_keeps_the_envelope():
+    body, _ = _image_request(types.ImageChunk(data=b"PNG", format="png"))
+    _, decoded = decode_forward_backward_request(body)
+    assert (decoded["model_id"], decoded["seq_id"]) == ("model-x", 7)
+    assert "expected_tokens" in decoded["validation_error"]
+
+
+def test_a_proto_image_with_override_dimensions_is_refused():
+    from tinker.proto import tinker_public_pb2 as public_pb
+
+    request = public_pb.ForwardBackwardRequest()
+    request.ParseFromString(_image_request(types.ImageChunk(data=b"PNG", format="png", expected_tokens=3))[0])
+    request.data[0].model_input[1].image.override_dimensions.width = 8
+    _, decoded = decode_forward_backward_request(request.SerializeToString())
+    assert "override_dimensions" in decoded["validation_error"]

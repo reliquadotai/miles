@@ -141,6 +141,8 @@ class MarketBackend:
                "num_samples": int(payload.get("num_samples", 1)), "max_tokens": int(params["max_tokens"]),
                "temperature": temperature, "stop": list(stop or []), "adapter": self._adapter(lora_path),
                "nonce": nonce}
+        if payload.get("images"):
+            job["images"] = list(payload["images"])     # data URIs, in prompt order: miners started with images
         if self.routing:
             job["routing"] = "upload"
         deadline = (self._now() + self.sample_timeout_s

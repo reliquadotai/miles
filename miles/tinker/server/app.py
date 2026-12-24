@@ -29,6 +29,7 @@ from miles.tinker.server.proto_codec import (
     decode_forward_backward_request,
     maybe_decompress,
 )
+from miles.tinker.server.vision import VisionPreprocessor
 
 RETRIEVE_LONG_POLL_S = 30.0
 
@@ -101,10 +102,48 @@ def _from_this_host(request: Request) -> bool:
         return False
 
 
+NO_VISION = "this gateway trains no images (start it with --tinker-vision)"
+
+
+async def _attach_images(payload: dict, vision: VisionPreprocessor | None) -> dict:
+    """Image datums get their vision inputs; a refusal keeps the queue envelope, like any content error."""
+    if "validation_error" in payload or not any("images" in datum for datum in payload["datums"]):
+        return payload
+    envelope = {"model_id": payload["model_id"], "seq_id": payload["seq_id"]}
+    if vision is None:
+        return envelope | {"validation_error": NO_VISION}
+    try:
+        # the image processor is CPU-bound
+        await asyncio.to_thread(vision.attach, payload)
+    except (UserInputError, KeyError, TypeError, ValueError, IndexError) as error:
+        # as decode_command: a refused datum must not leave a hole in the model's seq order
+        return envelope | {"validation_error": str(error)}
+    return payload
+
+
+async def _sample_images(payload: dict, vision: VisionPreprocessor | None) -> dict:
+    """An image prompt: pad ids in its runs, its images as data URIs for the miners and their sha256 for the
+    sample registry. A text prompt on a vision gateway may not carry the pad id (it would pass for an image)."""
+    images = payload.pop("images", None)
+    if not images:
+        if vision is not None and vision.image_pad_id in payload["prompt_tokens"]:
+            raise UserInputError("the image pad token appears outside an image chunk")
+        return payload
+    if vision is None:
+        raise UserInputError(NO_VISION)
+    tokens, uris, digests = await asyncio.to_thread(vision.prompt, payload["prompt_tokens"], images)
+    return payload | {"prompt_tokens": tokens, "images": uris, "image_sha256": digests}
+
+
 def build_app(
-    service: TinkerService, *, allowed_keys: frozenset[str] | None = None, internal_token: str | None = None
+    service: TinkerService,
+    *,
+    allowed_keys: frozenset[str] | None = None,
+    internal_token: str | None = None,
+    vision: VisionPreprocessor | None = None,
 ) -> FastAPI:
-    """``internal_token`` None: no wrapper token, the internal routes answer 403."""
+    """``internal_token`` None: no wrapper token, the internal routes answer 403.
+    ``vision`` None: image datums are refused."""
     app = FastAPI()
     app.state.allowed_key_digests = allowed_key_digests() if allowed_keys is None else allowed_keys
     app.state.internal_token = internal_token
@@ -215,6 +254,7 @@ def build_app(
             op, payload = decode_forward_backward_request(body)
         else:
             op, payload = decode_command("forward_backward", await request.json())
+        payload = await _attach_images(payload, vision)
         request_id = service.submit(_tenant(request), op, payload)
         return {"request_id": request_id, "model_id": payload["model_id"]}
 
@@ -330,7 +370,7 @@ def build_app(
 
     @app.post("/api/v1/asample")
     async def asample(request: Request):
-        payload = decode_sample_request(await request.json())
+        payload = await _sample_images(decode_sample_request(await request.json()), vision)
         request_id, sequence_ids = service.submit_sample(_tenant(request), payload)
         return {"request_id": request_id, "sample_sequence_ids": sequence_ids}
 

@@ -21,6 +21,7 @@ from miles.tinker.routing import DatumRouting, parse_routing_shape
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app, internal_token
 from miles.tinker.server.encoding import assert_installed_sdk_version
+from miles.tinker.server.vision import VisionPreprocessor
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
@@ -84,6 +85,9 @@ async def serve(args, *, disposer: Disposer):
     await trainer.init(trainer_request)
     disposer.add(trainer)
 
+    # --tinker-vision: the checkpoint's image processor turns image chunks into the mm provider's inputs
+    vision = VisionPreprocessor.from_checkpoint(args.hf_checkpoint) if args.tinker_vision else None
+    vision_kwargs = {"vision": True, "merge_size": vision.merge_size} if vision is not None else {}
     lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
     config = GatewayConfig(
         base_model=args.tinker_base_model or args.hf_checkpoint,
@@ -121,10 +125,11 @@ async def serve(args, *, disposer: Disposer):
             dp_size=dp_size,
             inference_controller=inference_controller if args.starts_inference_engines else None,
             base_checkpoint=args.hf_checkpoint,
+            **vision_kwargs,
         )
         await backend.pin_snapshot(None, None)
     else:
-        backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size)
+        backend = MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size, **vision_kwargs)
     market = mirror = routing = None
     if args.tinker_routing is not None:
         assert args.tinker_market_url is not None, "--tinker-routing needs --tinker-market-url"
@@ -142,7 +147,7 @@ async def serve(args, *, disposer: Disposer):
     # a weights state a lost pod saved is fetched back from the order's bucket before a load
     restore = None if mirror is None else CheckpointRestorer(mirror, backend, config.checkpoint_root).restore
     service = TinkerService(backend, config, mirror=mirror, restore=restore, routing=routing)
-    app = build_app(service, internal_token=internal_token())
+    app = build_app(service, internal_token=internal_token(), vision=vision)
     if market is not None:
         mount_adapter_route(app, market)
 

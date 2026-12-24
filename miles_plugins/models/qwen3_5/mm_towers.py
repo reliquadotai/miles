@@ -30,6 +30,27 @@ MM_KWARGS = (
 )
 
 
+def check_multimodal_args(args) -> None:
+    """Who builds the mRoPE positions and row placement: SGLang's token-space processor or the Tinker gateway."""
+    if not (
+        args.multimodal_token_space_processing
+        or getattr(args, "tinker_vision", False)  # config-access-exempt: rollout configs carry no tinker_vision
+    ):
+        raise ValueError(
+            "the Qwen3.5 multimodal model takes its mRoPE positions from SGLang's token-space processor "
+            "(--multimodal-token-space-processing) or from the Tinker gateway (--tinker-vision); set one"
+        )
+    if args.qkv_format != "thd" or args.allgather_cp:
+        raise ValueError(
+            "the Qwen3.5 multimodal model packs its mRoPE positions per sample; use --qkv-format thd without --allgather-cp"
+        )
+    if args.megatron_to_hf_mode != "raw":
+        raise ValueError(
+            "the Qwen3.5 multimodal model takes its media row placement and mRoPE positions from the trainer, "
+            "which builds them under --megatron-to-hf-mode raw only"
+        )
+
+
 def check_multimodal_setup(config, sglang) -> None:
     """Refuse RoPE fusion the engine cannot mirror, and warn when tensor-parallel engines shard the vision tower."""
     try:

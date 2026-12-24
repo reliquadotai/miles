@@ -3,7 +3,7 @@
 import numpy as np
 
 from miles.tinker.core.types import UserInputError
-from miles.tinker.server.encoding import EXTRA_OUTPUTS, build_datum
+from miles.tinker.server.encoding import EXTRA_OUTPUTS, append_image, build_datum
 from tinker.proto import tinker_public_pb2 as public_pb
 
 PROTO_CONTENT_TYPE = "application/x-protobuf"
@@ -42,12 +42,21 @@ def _decode_forward_backward(message) -> dict:
     datums = []
     for index, datum in enumerate(message.data):
         tokens: list[int] = []
+        images: list[dict] = []
         for chunk in datum.model_input:
-            if chunk.WhichOneof("chunk") != "encoded_text":
-                raise UserInputError(f"unsupported model_input chunk type: {chunk.WhichOneof('chunk')}")
-            tokens.extend(np.frombuffer(chunk.encoded_text.tokens, dtype=np.int32).tolist())
+            kind = chunk.WhichOneof("chunk")
+            if kind == "encoded_text":
+                tokens.extend(np.frombuffer(chunk.encoded_text.tokens, dtype=np.int32).tolist())
+            elif kind == "image":
+                image = chunk.image
+                if image.HasField("override_dimensions"):
+                    raise UserInputError(f"image {len(images)}: override_dimensions is not supported")
+                expected = image.expected_tokens if image.HasField("expected_tokens") else None
+                append_image(tokens, images, image.data, image.format, expected)
+            else:
+                raise UserInputError(f"unsupported model_input chunk type: {kind}")
         inputs = {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()}
-        datums.append(build_datum(tokens, inputs, index))
+        datums.append(build_datum(tokens, inputs, index, images))
 
     loss_fn_config = dict(message.loss_fn_config)
     # Tinker SDK's v2 protobuf config supports both numeric and string values.

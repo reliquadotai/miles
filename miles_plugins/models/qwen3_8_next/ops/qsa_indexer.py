@@ -12,6 +12,8 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import Tensor
 
+from miles_plugins.models.qwen3_8_next.ops.indexer_rope import indexer_rope_rows
+
 
 def _indexer_acc_dtype(x):
     return x.dtype if x.dtype in (torch.float32, torch.float64) else torch.float32
@@ -164,8 +166,10 @@ class Qwen38NextQSAIndexer(MegatronModule):
         positions: Tensor,
         rotary_pos_emb: Tensor,
         layout: PackedBlockLayout | None = None,
+        per_token: bool = False,
     ):
-        """``[T, hidden] -> (q [T, n_heads, head_dim], block_k [B, head_dim])``."""
+        """``[T, hidden] -> (q [T, n_heads, head_dim], block_k [B, head_dim])``. ``per_token``: mRoPE rows, see
+        ``indexer_rope_rows``."""
         qk, _ = self.index_qk_proj(hidden_states)
         split = self.n_heads * self.head_dim
         q_raw, token_k = qk[..., :split], qk[..., split:]
@@ -185,10 +189,12 @@ class Qwen38NextQSAIndexer(MegatronModule):
             block_local = torch.arange(block_k.shape[0], device=positions.device)
         else:
             block_local = layout.block_local
-        # sglang rotates a compressed key at the position of its block's first token
-        block_positions = block_local * self.compress_ratio
-        q = apply_indexer_rope(q, rotary_pos_emb, positions)
-        block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_positions).squeeze(1)
+        # a compressed key turns at its block's first token (sglang, HF)
+        q_rows, block_rows = indexer_rope_rows(
+            positions, block_local, self.compress_ratio, None if layout is None else layout.block_first_token, per_token
+        )
+        q = apply_indexer_rope(q, rotary_pos_emb, q_rows)
+        block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_rows).squeeze(1)
         return q, block_k
 
     def score_blocks(
@@ -213,6 +219,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         positions: Tensor,
         rotary_pos_emb: Tensor,
         cu_seqlens: Tensor | None = None,
+        per_token: bool = False,
     ) -> Tensor:
         """``[T, hidden] -> [T, token_topk]`` int32 token indices, ``-1`` where unused.
 
@@ -224,7 +231,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         if cu_seqlens is not None and cu_seqlens.numel() > 2:
             layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
 
-        q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout)
+        q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout, per_token=per_token)
         logits = self.score_blocks(q, block_k, positions, layout=layout)
 
         k = min(self.block_topk, logits.shape[-1])
