@@ -14,8 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
+import logging
 import os
 import re
+import time
+from collections.abc import Awaitable, Callable
 
 import httpx
 
@@ -23,9 +27,14 @@ from miles.tinker.core.types import MirrorError
 from miles.tinker.core.utils import BUCKET_SEGMENT as _SEGMENT
 from miles.tinker.core.utils import bucket_segment
 
+logger = logging.getLogger(__name__)
+
 PREFIX = "reliquary/tinker-checkpoints"
 PUT_ATTEMPTS = 2
 PUT_CONCURRENCY = 4
+# A market restart takes one to two minutes: a save waits for it instead of failing the training loop.
+CALL_RETRY_S = 600.0
+CALL_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 CHUNK_BYTES = 8 << 20
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _TASK_IN_URL = re.compile(r"/rl/([a-z0-9][a-z0-9-]{0,62})/trainer/?$")
@@ -46,13 +55,14 @@ def _error(reply: httpx.Response, what: str) -> MirrorError:
 
 
 class CheckpointMirror:
-    def __init__(self, market_url: str, token: str, *, task_id: str, http: httpx.AsyncClient | None = None, put_concurrency: int = PUT_CONCURRENCY) -> None:
+    def __init__(self, market_url: str, token: str, *, task_id: str, http: httpx.AsyncClient | None = None, put_concurrency: int = PUT_CONCURRENCY, now: Callable[[], float] = time.monotonic, sleep: Callable[[float], Awaitable] = asyncio.sleep) -> None:
         self.market_url = market_url.rstrip("/")
         self.task_id = task_id
         self._headers = {"Authorization": f"Bearer {token}"}
         # a few hundred MB per PUT: no read timeout between chunks beyond this
         self._http = http or httpx.AsyncClient(timeout=httpx.Timeout(120.0))
         self._puts = asyncio.Semaphore(put_concurrency)
+        self._now, self._sleep = now, sleep
 
     def _ids(self, model_id: str, kind: str, name: str) -> tuple[str, str, str]:
         return bucket_segment(model_id, ":", _SEGMENT), bucket_segment(kind, ":", _SEGMENT), bucket_segment(name, ":", _SEGMENT)
@@ -61,13 +71,24 @@ class CheckpointMirror:
         return "/".join((PREFIX, self.task_id, *ids, bucket_segment(commit_id, ":", _SEGMENT), bucket_segment(file, "/", _FILE, "-")))
 
     async def _call(self, route: str, body: dict, what: str) -> dict:
-        try:
-            reply = await self._http.post(f"{self.market_url}/tinker/checkpoints/{route}", json=body, headers=self._headers)
-        except httpx.HTTPError as error:
-            raise MirrorError(f"market unreachable ({what}): {error}") from None
-        if reply.status_code != 200:
-            raise _error(reply, what)
-        return reply.json()
+        """One market call, retried on network errors and 5xx (the market restarting) for ``CALL_RETRY_S``. Every route
+        may be repeated after a lost reply: grants are stateless, a commit or a delete writes the same index again."""
+        deadline = self._now() + CALL_RETRY_S
+        for attempt in itertools.count():
+            try:
+                reply = await self._http.post(f"{self.market_url}/tinker/checkpoints/{route}", json=body, headers=self._headers)
+                if reply.status_code == 200:
+                    return reply.json()
+                error = _error(reply, what)
+                if reply.status_code < 500:
+                    raise error
+            except httpx.HTTPError as problem:
+                error = MirrorError(f"market unreachable ({what}): {problem}")
+            if self._now() >= deadline:
+                raise error
+            logger.warning("%s; retrying", error)
+            await self._sleep(CALL_BACKOFF_S[min(attempt, len(CALL_BACKOFF_S) - 1)])
+        raise AssertionError("unreachable")
 
     async def read_urls(self, keys: list[str]) -> dict[str, str]:
         return (await self._call("reads", {"keys": keys}, "the download"))["urls"]

@@ -40,7 +40,10 @@ from miles.tinker.core.types import UserInputError
 logger = logging.getLogger(__name__)
 
 RESULT_POLL_S = 20.0
-SAMPLE_TIMEOUT_S = 900.0
+SAMPLE_TIMEOUT_S = 900.0              # the wait for a miner, on top of the generation time below
+# The market's own lease floors (reliquary tinker_market/jobs.py): a miner within its lease is never given up on.
+LEASE_TOKENS_PER_S = 8.0
+PREFILL_FLOOR_TOK_S = 2000.0
 VERDICT_FLUSH_S = 10.0
 RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)
 ROUTING_STATS_RETRIES = 3
@@ -75,6 +78,10 @@ def _draw_keys(nonce: str, rollout_index: int, length: int) -> list[int]:
     from reliquary.tinker_market.miner import draw_keys
 
     return draw_keys(nonce, rollout_index, length)
+
+
+def generation_s(prompt_tokens: int, max_tokens: int) -> float:
+    return prompt_tokens / PREFILL_FLOOR_TOK_S + max_tokens / LEASE_TOKENS_PER_S
 
 
 class MarketBackend:
@@ -138,7 +145,8 @@ class MarketBackend:
             job["images"] = list(payload["images"])     # data URIs, in prompt order: miners started with images
         if self.routing:
             job["routing"] = "upload"
-        deadline = self._now() + self.sample_timeout_s
+        deadline = (self._now() + self.sample_timeout_s
+                    + generation_s(len(job["prompt_tokens"]), job["max_tokens"]))
         jobs = f"{self.market_url}/tinker/jobs"
         try:
             # A retried POST is a no-op on the market (same job id): safe to resend after a lost reply.
