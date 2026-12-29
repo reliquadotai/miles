@@ -12,7 +12,7 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
-from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer, get_transformer_layer_offset
 
 from miles.utils.hf_utils.config import load_hf_config
 from miles_plugins.models.qwen3_5.model import _get_text_config
@@ -22,6 +22,7 @@ from miles_plugins.models.qwen3_8_next.hyper_connection import (
     Qwen38NextHyperConnection,
     Qwen38NextPLEHyperConnection,
 )
+from miles_plugins.models.qwen3_8_next.layer import Qwen38NextTransformerLayer
 from miles_plugins.models.qwen3_8_next.ops.attention import Qwen38NextAttention
 
 
@@ -129,6 +130,12 @@ def get_qwen3_8_next_spec(args, config, vp_stage=None):
     for layer_id in range(num_layers_to_build):
         global_layer_id = layer_id + offset
         layer_spec = copy.deepcopy(transformer_layer_spec.layer_specs[layer_id])
+
+        if layer_spec.module is not HyperConnectionTransformerLayer:
+            raise NotImplementedError(
+                f"Qwen3.8-Next expects Megatron's HyperConnectionTransformerLayer, got {layer_spec.module}"
+            )
+        layer_spec.module = Qwen38NextTransformerLayer
 
         with_ple = global_layer_id in config.qwen3_8_next_ple_layer_ids
         layer_spec.submodules.self_attention_hyper_connection = _hc_spec(with_ple=with_ple)

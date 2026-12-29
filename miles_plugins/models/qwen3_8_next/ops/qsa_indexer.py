@@ -14,6 +14,9 @@ from torch import Tensor
 
 from miles_plugins.models.qwen3_8_next.ops.indexer_rope import indexer_rope_rows
 
+# fp32 elements of one chunk's [rows, blocks, heads] scores (1 GiB)
+SCORE_CHUNK_ELEMENTS = 1 << 28
+
 
 def _indexer_acc_dtype(x):
     return x.dtype if x.dtype in (torch.float32, torch.float64) else torch.float32
@@ -122,10 +125,12 @@ def compress_keys_by_mean_packed(token_k: Tensor, layout: PackedBlockLayout) -> 
     return (summed / counts.clamp_min(1)).to(token_k.dtype)
 
 
-def packed_block_causal_mask(query_positions: Tensor, layout: PackedBlockLayout, compress_ratio: int) -> Tensor:
-    """``[T, num_blocks]`` bool, restricted to each query's own sequence."""
+def packed_block_causal_mask(
+    query_positions: Tensor, layout: PackedBlockLayout, compress_ratio: int, rows: slice = slice(None)
+) -> Tensor:
+    """``[T, num_blocks]`` bool, restricted to each query's own sequence. ``rows``: the queries' slice of the batch."""
     blocks = torch.arange(layout.num_blocks, device=query_positions.device).unsqueeze(0)
-    lo = layout.token_block_start.unsqueeze(1)
+    lo = layout.token_block_start[rows].unsqueeze(1)
     first_invalid = lo + ((query_positions + 1) // compress_ratio).unsqueeze(1)
     return (blocks >= lo) & (blocks < first_invalid)
 
@@ -203,14 +208,16 @@ class Qwen38NextQSAIndexer(MegatronModule):
         block_k: Tensor,
         query_positions: Tensor,
         layout: PackedBlockLayout | None = None,
+        rows: slice = slice(None),
     ) -> Tensor:
-        """``[T, num_blocks]`` fp32 logits, invalid blocks at ``-inf``."""
+        """``[T, num_blocks]`` fp32 logits, invalid blocks at ``-inf``. ``q`` and ``query_positions`` hold the
+        ``rows`` slice of the batch's queries."""
         scores = torch.einsum("mhd,nd->mnh", q.float(), block_k.float())
         logits = torch.relu(scores).sum(dim=-1) / math.sqrt(self.head_dim)
         if layout is None:
             valid = block_causal_mask(query_positions, block_k.shape[0], self.compress_ratio)
         else:
-            valid = packed_block_causal_mask(query_positions, layout, self.compress_ratio)
+            valid = packed_block_causal_mask(query_positions, layout, self.compress_ratio, rows)
         return logits.masked_fill(~valid, float("-inf"))
 
     def forward(
@@ -232,11 +239,18 @@ class Qwen38NextQSAIndexer(MegatronModule):
             layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
 
         q, block_k = self.project_qk(hidden_states, positions, rotary_pos_emb, layout=layout, per_token=per_token)
-        logits = self.score_blocks(q, block_k, positions, layout=layout)
-
-        k = min(self.block_topk, logits.shape[-1])
-        block_scores, block_idx = torch.topk(logits, k, dim=-1)
-        block_idx = block_idx.masked_fill(block_scores == float("-inf"), -1)
+        # Scores are [rows, blocks, heads] fp32, quadratic in length: score and pick per chunk of query rows,
+        # each row's math unchanged.
+        k = min(self.block_topk, block_k.shape[0])
+        chunk = max(1, SCORE_CHUNK_ELEMENTS // max(1, block_k.shape[0] * self.n_heads))
+        picked = []
+        for start in range(0, q.shape[0], chunk):
+            rows = slice(start, start + chunk)
+            logits = self.score_blocks(q[rows], block_k, positions[rows], layout=layout, rows=rows)
+            block_scores, block_idx = torch.topk(logits, k, dim=-1)
+            picked.append(block_idx.masked_fill(block_scores == float("-inf"), -1))
+            del logits, block_scores
+        block_idx = torch.cat(picked) if len(picked) > 1 else picked[0]
 
         offsets = torch.arange(self.compress_ratio, device=block_idx.device)
         if layout is None:
