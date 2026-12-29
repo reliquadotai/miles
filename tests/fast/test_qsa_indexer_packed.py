@@ -158,3 +158,45 @@ def test_selection_equals_single_sequence_runs(lens):
                     f"sequence {i} row {row}: packed selection {sorted(got_set)} "
                     f"!= single-sequence {sorted(want_set)}"
                 )
+
+
+@pytest.mark.parametrize("lens", [[37, 13, 22], [101]])
+def test_chunked_scoring_selects_the_same_blocks(lens, monkeypatch):
+    """Scoring and picking per chunk of query rows returns the selection of a single pass."""
+    if not torch.cuda.is_available():
+        pytest.skip("indexer projection needs a CUDA device (TELinear)")
+
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from miles_plugins.models.qwen3_8_next.ops import qsa_indexer
+
+    hidden = 64
+    config = TransformerConfig(
+        num_layers=1, hidden_size=hidden, num_attention_heads=4, params_dtype=torch.bfloat16, bf16=True
+    )
+    config.qwen3_8_next_indexer_n_heads = 2
+    config.qwen3_8_next_indexer_kv_heads = 1
+    config.qwen3_8_next_indexer_head_dim = 32
+    config.qwen3_8_next_indexer_budget = 16
+    config.qwen3_8_next_indexer_compress_ratio = RATIO
+
+    indexer = qsa_indexer.Qwen38NextQSAIndexer(config, layer_number=1).cuda()
+    cu = torch.tensor([0, *lens]).cumsum(0).to(torch.int32).cuda()
+    total = int(cu[-1])
+    positions = _packed_positions(cu.cpu(), total).cuda()
+    torch.manual_seed(0)
+    hidden_states = torch.randn(total, hidden, device="cuda", dtype=torch.bfloat16)
+    rotary_dim = 8
+    inv_freq = 1.0 / (1e7 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device="cuda") / rotary_dim))
+    freqs = torch.outer(torch.arange(total, dtype=torch.float32, device="cuda"), inv_freq)
+    rotary_pos_emb = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
+    cu_seqlens = cu if len(lens) > 1 else None
+
+    with torch.no_grad():
+        whole = indexer(hidden_states, positions, rotary_pos_emb, cu_seqlens=cu_seqlens)
+        num_blocks = sum(-(-length // RATIO) for length in lens)
+        for rows in (1, 7, total - 1):
+            elements = rows * num_blocks * config.qwen3_8_next_indexer_n_heads
+            monkeypatch.setattr(qsa_indexer, "SCORE_CHUNK_ELEMENTS", elements)
+            chunked = indexer(hidden_states, positions, rotary_pos_emb, cu_seqlens=cu_seqlens)
+            assert torch.equal(chunked, whole), f"{rows} rows per chunk changed the selection"
