@@ -2,8 +2,10 @@
 
 Every reduction and elementwise step runs in fp32, with one cast onto the output dtype
 at the end. The backward computes the gradient of a weight only when that weight trains.
-Token indices are promoted before multiplying by the stream width: long sequences can
-exceed 2**31 elements even when the token count fits in int32.
+``tf32`` runs the gates' matrix products in TF32 (still fp32 tensors), except those
+that produce a weight's gradient. Token indices are promoted before multiplying by the
+stream width: long sequences can exceed 2**31 elements even when the token count fits
+in int32.
 """
 
 import torch
@@ -118,10 +120,22 @@ def _combine_bwd_kernel(
     tl.store(dy_ptr + t * C + offs, dy.to(dy_ptr.dtype.element_ty), mask=mask)
 
 
-def _gate_chain_fwd(normed, w_down, w_up, n):
+def _linear(x, w, tf32):
+    """fp32 ``x @ w.t()``, in TF32 when asked; the process-wide switch is restored."""
+    if not tf32:
+        return F.linear(x, w.float())
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        return F.linear(x, w.float())
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+def _gate_chain_fwd(normed, w_down, w_up, n, tf32):
     """fp32 gate = sigmoid(Wup silu(Wdown N / n)). Returns (gate, z1) fp32."""
-    z1 = F.linear(normed, w_down.float()) / n
-    gate = torch.sigmoid(F.linear(F.silu(z1), w_up.float()))
+    z1 = _linear(normed, w_down, tf32) / n
+    gate = torch.sigmoid(_linear(F.silu(z1), w_up, tf32))
     return gate, z1
 
 
@@ -129,31 +143,31 @@ class _HCMixInject(torch.autograd.Function):
     """Fused mix + inject gate."""
 
     @staticmethod
-    def forward(ctx, x2d, weight, w_down, w_up, w_inject, n, eps):
+    def forward(ctx, x2d, weight, w_down, w_up, w_inject, n, eps, tf32):
         T, W = x2d.shape
         C = W // n
         normed, rstd = grouped_rmsnorm_fwd(x2d, weight, n, eps)
-        gate, _ = _gate_chain_fwd(normed, w_down, w_up, n)
+        gate, _ = _gate_chain_fwd(normed, w_down, w_up, n, tf32)
         mixed = torch.empty(T, C, dtype=x2d.dtype, device=x2d.device)
         if T > 0:
             _gate_mul_mean_fwd_kernel[(T,)](gate, normed, mixed, T, N=n, C=C, BLOCK_C=block_c(C))
         if w_inject is not None:
-            h_post = 2.0 * torch.sigmoid(F.linear(normed, w_inject.float()) / n)
+            h_post = 2.0 * torch.sigmoid(_linear(normed, w_inject, tf32) / n)
         else:
             h_post = x2d.new_empty(0, dtype=torch.float32)
         ctx.save_for_backward(x2d, weight, w_down, w_up, w_inject, rstd)
-        ctx.n, ctx.eps = n, eps
+        ctx.n, ctx.eps, ctx.tf32 = n, eps, tf32
         return mixed, h_post
 
     @staticmethod
     def backward(ctx, dmixed, dh_post):
         x2d, weight, w_down, w_up, w_inject, rstd = ctx.saved_tensors
-        n, eps = ctx.n, ctx.eps
+        n, eps, tf32 = ctx.n, ctx.eps, ctx.tf32
         _, weight_trains, down_trains, up_trains, inject_trains, *_ = ctx.needs_input_grad
         T, W = x2d.shape
         C = W // n
         normed, _ = grouped_rmsnorm_fwd(x2d, weight, n, eps)
-        gate, z1 = _gate_chain_fwd(normed, w_down, w_up, n)
+        gate, z1 = _gate_chain_fwd(normed, w_down, w_up, n, tf32)
         s1 = F.silu(z1)
 
         dmixed = dmixed.float()
@@ -164,22 +178,22 @@ class _HCMixInject(torch.autograd.Function):
 
         dz2 = dgate * gate * (1.0 - gate)
         dw_up = (dz2.t() @ s1).to(w_up.dtype) if up_trains else None
-        ds1 = dz2 @ w_up.float()
+        ds1 = _linear(dz2, w_up.t(), tf32)
         sig_z1 = torch.sigmoid(z1)
         dz1 = ds1 * sig_z1 * (1.0 + z1 * (1.0 - sig_z1))
         dz1 = dz1 / n  # z1 = (N @ w_down^T) / n
         dw_down = (dz1.t() @ normed).to(w_down.dtype) if down_trains else None
-        dnormed += dz1 @ w_down.float()
+        dnormed += _linear(dz1, w_down.t(), tf32)
 
         dw_inject = None
         if w_inject is not None and dh_post is not None and dh_post.numel() > 0:
-            u = F.linear(normed, w_inject.float()) / n
+            u = _linear(normed, w_inject, tf32) / n
             sig_u = torch.sigmoid(u)
             du = dh_post.float() * 2.0 * sig_u * (1.0 - sig_u)
             du = du / n
             if inject_trains:
                 dw_inject = (du.t() @ normed).to(w_inject.dtype)
-            dnormed += du @ w_inject.float()
+            dnormed += _linear(du, w_inject.t(), tf32)
 
         dweight = None
         if weight_trains:
@@ -195,6 +209,7 @@ class _HCMixInject(torch.autograd.Function):
             dw_down,
             dw_up,
             dw_inject,
+            None,
             None,
             None,
         )
@@ -230,11 +245,11 @@ class _HCCombine(torch.autograd.Function):
         return dout, dy, dh_post.to(ctx.h_post_dtype), None
 
 
-def hc_mix_inject(x, weight, w_down, w_up, w_inject, n: int, eps: float):
+def hc_mix_inject(x, weight, w_down, w_up, w_inject, n: int, eps: float, *, tf32: bool = False):
     """Fused (grouped_gemma_rmsnorm -> hc_mix, hc_inject_gate)."""
     lead = x.shape[:-1]
     x2d = x.reshape(-1, x.shape[-1]).contiguous()
-    mixed, h_post = _HCMixInject.apply(x2d, weight, w_down, w_up, w_inject, n, eps)
+    mixed, h_post = _HCMixInject.apply(x2d, weight, w_down, w_up, w_inject, n, eps, tf32)
     mixed = mixed.reshape(*lead, -1)
     if w_inject is not None:
         h_post = h_post.reshape(*lead, n)

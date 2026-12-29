@@ -92,6 +92,7 @@ def get_qwen3_8_next_spec(args, config, vp_stage=None):
 
     _apply_qwen3_8_next_config(config, text_config)
     config.qwen3_8_next_hf_checkpoint = args.hf_checkpoint
+    config.qwen3_8_next_hc_tf32 = args.qwen3_8_next_hc_matmul == "tf32"
 
     if getattr(
         config, "virtual_pipeline_model_parallel_size", None
