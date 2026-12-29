@@ -16,6 +16,7 @@ from miles_plugins.models.qwen3_8_next.ops.indexer_rope import indexer_rope_rows
 
 # fp32 elements of one chunk's [rows, blocks, heads] scores (1 GiB)
 SCORE_CHUNK_ELEMENTS = 1 << 28
+_ALL_ROWS = slice(None)
 
 
 def _indexer_acc_dtype(x):
@@ -126,7 +127,7 @@ def compress_keys_by_mean_packed(token_k: Tensor, layout: PackedBlockLayout) -> 
 
 
 def packed_block_causal_mask(
-    query_positions: Tensor, layout: PackedBlockLayout, compress_ratio: int, rows: slice = slice(None)
+    query_positions: Tensor, layout: PackedBlockLayout, compress_ratio: int, rows: slice = _ALL_ROWS
 ) -> Tensor:
     """``[T, num_blocks]`` bool, restricted to each query's own sequence. ``rows``: the queries' slice of the batch."""
     blocks = torch.arange(layout.num_blocks, device=query_positions.device).unsqueeze(0)
@@ -196,7 +197,11 @@ class Qwen38NextQSAIndexer(MegatronModule):
             block_local = layout.block_local
         # a compressed key turns at its block's first token (sglang, HF)
         q_rows, block_rows = indexer_rope_rows(
-            positions, block_local, self.compress_ratio, None if layout is None else layout.block_first_token, per_token
+            positions,
+            block_local,
+            self.compress_ratio,
+            None if layout is None else layout.block_first_token,
+            per_token,
         )
         q = apply_indexer_rope(q, rotary_pos_emb, q_rows)
         block_k = apply_indexer_rope(block_k.unsqueeze(1), rotary_pos_emb, block_rows).squeeze(1)
@@ -208,7 +213,7 @@ class Qwen38NextQSAIndexer(MegatronModule):
         block_k: Tensor,
         query_positions: Tensor,
         layout: PackedBlockLayout | None = None,
-        rows: slice = slice(None),
+        rows: slice = _ALL_ROWS,
     ) -> Tensor:
         """``[T, num_blocks]`` fp32 logits, invalid blocks at ``-inf``. ``q`` and ``query_positions`` hold the
         ``rows`` slice of the batch's queries."""
