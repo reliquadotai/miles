@@ -135,3 +135,19 @@ class TestTrainerTokenBudget:
         else:
             await with_disposer(serve_tinker.serve, args)
             assert tinker_startup.trainer.request is not None
+
+
+@pytest.mark.parametrize(
+    ("base_args", "expected"),
+    [
+        ({"num_experts": None}, False),
+        ({"num_experts": 256, "moe_aux_loss_coeff": 0.0, "moe_z_loss_coeff": None}, False),
+        ({"num_experts": 256, "moe_aux_loss_coeff": [0.0, 0.01]}, True),
+        ({"num_experts": 256, "moe_aux_loss_coeff": 0.0, "moe_z_loss_coeff": 0.001}, True),
+        # unset: the checkpoint's own coefficient applies
+        ({"num_experts": 256, "moe_aux_loss_coeff": None}, True),
+    ],
+)
+def test_a_router_loss_keeps_the_backward_of_zero_gradient_datums(base_args: dict, expected: bool) -> None:
+    args = SimpleNamespace(raw_megatron=SimpleNamespace(base_args=base_args))
+    assert serve_tinker._may_train_router_loss(args) is expected

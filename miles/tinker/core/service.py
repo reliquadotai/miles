@@ -110,7 +110,9 @@ class TinkerService:
         # one restore per path at a time; an entry lives while a call for its path is in flight
         self._restore_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self.futures = RequestFutureStore()
-        self.scheduler = RequestScheduler(config.batch_token_budget)
+        self.scheduler = RequestScheduler(
+            config.batch_token_budget, skip_zero_gradient_backward=config.skip_zero_gradient_backward
+        )
         self.models: dict[str, ModelRecord] = {}
         self.sessions: dict[str, SessionRecord] = {}
         self.sampling_sessions: dict[str, SamplingSessionRecord] = {}
@@ -514,9 +516,7 @@ class TinkerService:
         refs = sorted(batch.datums, key=lambda ref: ref.model_queue.slot)
         slot_datums = [(ref.model_queue.slot, ref.datum) for ref in refs]
         self._batch_counter += 1
-        forward = (
-            self.backend.forward_backward if batch.op == CommandOp.FORWARD_BACKWARD else self.backend.forward_only
-        )
+        forward = self.backend.forward_backward if batch.needs_backward else self.backend.forward_only
         try:
             outputs = await forward(self._batch_counter, slot_datums, batch.loss_fn, batch.loss_fn_config)
         except UserInputError as error:

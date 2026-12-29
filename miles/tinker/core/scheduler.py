@@ -19,6 +19,10 @@ class DatumRef:
         return self.request.datums[self.local_index]
 
     @property
+    def zero_gradient(self) -> bool:
+        return self.request.zero_gradient[self.local_index]
+
+    @property
     def arrival(self) -> int:
         return self.request.command.arrival
 
@@ -31,6 +35,8 @@ class BatchUnit:
     loss_fn: str | None
     loss_fn_config: dict | None
     datums: list[DatumRef]
+    # False: the forward alone, also for a FORWARD_BACKWARD op whose datums all have a zero gradient
+    needs_backward: bool
 
 
 @dataclass
@@ -42,8 +48,9 @@ class BarrierUnit:
 
 
 class RequestScheduler:
-    def __init__(self, batch_token_budget: int) -> None:
+    def __init__(self, batch_token_budget: int, *, skip_zero_gradient_backward: bool = False) -> None:
         self.batch_token_budget = batch_token_budget
+        self.skip_zero_gradient_backward = skip_zero_gradient_backward
         self._model_queues: dict[str, ModelRequestQueue] = {}
 
     def add_model_queue(self, model_queue: ModelRequestQueue) -> None:
@@ -81,7 +88,8 @@ class RequestScheduler:
             for request in model_queue.open_batch_run():
                 datums.extend(
                     DatumRef(model_queue, request, index)
-                    for index in range(request.num_issued_datums, len(request.datums))
+                    for index in range(len(request.datums))
+                    if index not in request.issued
                 )
         return datums
 
@@ -92,10 +100,20 @@ class RequestScheduler:
             if (barrier := model_queue.ready_barrier()) is not None
         ]
 
+    def _needs_backward(self, ref: DatumRef) -> bool:
+        if ref.request.command.op != CommandOp.FORWARD_BACKWARD:
+            return False
+        return not (self.skip_zero_gradient_backward and ref.zero_gradient)
+
     def _pack_batch(self, seed: DatumRef, datums: list[DatumRef]) -> BatchUnit:
         pack_key = seed.request.pack_key()
+        needs_backward = self._needs_backward(seed)
         compatible = sorted(
-            (ref for ref in datums if ref.request.pack_key() == pack_key),
+            (
+                ref
+                for ref in datums
+                if ref.request.pack_key() == pack_key and self._needs_backward(ref) == needs_backward
+            ),
             key=lambda ref: (ref.arrival, ref.local_index),
         )
         picked: list[DatumRef] = []
@@ -107,13 +125,14 @@ class RequestScheduler:
             picked.append(ref)
             tokens += datum_tokens
         for ref in picked:
-            ref.request.num_issued_datums += 1
+            ref.request.issued.add(ref.local_index)
         command = seed.request.command
         return BatchUnit(
             op=command.op,
             loss_fn=command.payload.get("loss_fn"),
             loss_fn_config=command.payload.get("loss_fn_config"),
             datums=picked,
+            needs_backward=needs_backward,
         )
 
     def _merge_barriers(

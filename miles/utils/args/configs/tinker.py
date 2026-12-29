@@ -14,6 +14,13 @@ class TinkerConfig(BaseConfig):
         float | None,
         Arg(help="Full training: drop an optim_step whose gradient norm is over this (no update, skipped_grad_spike)"),
     ] = None
+    tinker_backward_zero_gradient: A[
+        bool,
+        Arg(
+            help="Run the backward also for datums whose gradient is zero, e.g. a rollout group with the same reward "
+            "everywhere (default: the forward alone, which still verifies their samples)"
+        ),
+    ] = False
     tinker_checkpoint_root: A[
         str | None,
         Arg(help="Directory for tinker:// checkpoints (required by serve_tinker.py)"),

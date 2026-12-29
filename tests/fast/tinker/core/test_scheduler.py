@@ -117,3 +117,44 @@ def test_forward_only_packs_only_within_one_loss():
     assert [ref.request.command.payload["loss_fn"] for ref in first.datums] == [
         "cross_entropy"
     ], "a DRO request must not execute under another request's loss"
+
+
+def _rl_datum(advantages: list[float]) -> dict:
+    n = len(advantages)
+    return {"tokens": list(range(n + 1)), "target_len": n, "sampling_logprobs": [0.0] * n, "advantages": advantages}
+
+
+def _units(skip: bool, datums: list[dict], loss_fn: str = "ppo", budget: int = 1000) -> list[tuple[bool, list[int]]]:
+    scheduler = RequestScheduler(budget, skip_zero_gradient_backward=skip)
+    model_queue = ModelRequestQueue("model-0", "tenant", slot=0)
+    scheduler.add_model_queue(model_queue)
+    _submit_fb(model_queue, 1, arrival=1, datums=datums, loss_fn=loss_fn)
+    units = []
+    while (unit := scheduler.schedule_next()) is not None:
+        assert unit.op == "forward_backward"
+        units.append((unit.needs_backward, [ref.local_index for ref in unit.datums]))
+    return units
+
+
+MIXED = [[0.0, 0.5], [0.0, 0.0], [0.0, -0.5], [0.0, -0.0]]
+
+
+def test_zero_gradient_datums_run_the_forward_alone_and_each_datum_is_issued_once():
+    datums = [_rl_datum(advantages) for advantages in MIXED]
+    assert _units(True, datums) == [(True, [0, 2]), (False, [1, 3])]
+    assert _units(True, datums, budget=3) == [(True, [0]), (False, [1]), (True, [2]), (False, [3])]
+    assert _units(False, datums) == [(True, [0, 1, 2, 3])]
+
+
+def test_a_loss_with_a_gradient_at_zero_advantage_keeps_its_backward():
+    for loss_fn in ("dro", "gumbel_match", "reliquary_gate"):
+        assert _units(True, [_rl_datum([0.0, 0.0])], loss_fn) == [(True, [0])]
+
+
+def test_a_nan_advantage_keeps_its_backward():
+    assert _units(True, [_rl_datum([0.0, float("nan")])]) == [(True, [0])]
+
+
+def test_zero_weights_are_a_zero_cross_entropy_gradient():
+    datums = [datum(2) | {"weights": weights} for weights in ([0.0, 1.0], [0.0, 0.0])]
+    assert _units(True, datums, "cross_entropy") == [(True, [0]), (False, [1])]

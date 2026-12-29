@@ -62,11 +62,11 @@ def routing_over_rows(stats, total_lengths: Sequence[int], qkv_format: str) -> l
     return out
 
 
-def _routing_over_collector(args, forward_only: bool):
+def _routing_over_collector(args):
     """``(after_forward, by_index)``: after each microbatch's train forward, the routing statistic the market's group
     rule reads, per datum (by sample index); ``(None, None)`` when it is not computed."""
     m = routing_replay_manager
-    if forward_only or m.stats_epsilon is None or not uses_rollout_replay(args, m):
+    if m.stats_epsilon is None or not uses_rollout_replay(args, m):
         return None, None
     by_index: dict[int, object] = {}
     warned = []
@@ -112,7 +112,7 @@ def run_forward_backward(
         config.finalize_model_grads_func = None
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
-    after_forward, routing_over = _routing_over_collector(args, forward_only)
+    after_forward, routing_over = _routing_over_collector(args)
     with (
         _rollout_replay(args, model, data_iterator, num_microbatches, rollout_data, forward_only),
         nullcontext() if forward_only or defer_grad_sync else accumulate_gradients(model),

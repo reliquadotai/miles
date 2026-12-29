@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass, field
 
-from miles.tinker.core.types import Command
+from miles.tinker.core.types import GRADIENT_SCALE_KEYS, Command, CommandOp
 
 
 @dataclass
@@ -12,9 +12,10 @@ class PendingRequest:
 
     command: Command
     datums: list[dict] = field(default_factory=list)  # batch ops only
-    num_issued_datums: int = 0
+    issued: set[int] = field(default_factory=set)  # datum indices already handed to a BatchUnit
     outputs: list[dict | None] = field(default_factory=list)
     remaining: int = 0
+    zero_gradient: list[bool] = field(default_factory=list)  # aligned with ``datums``
 
     @property
     def is_batch_op(self) -> bool:
@@ -30,6 +31,14 @@ class PendingRequest:
         """Datums pack into one BatchUnit only within the same (op, loss_fn, config)."""
         config = self.command.payload.get("loss_fn_config") or {}
         return (self.command.op, self.command.payload["loss_fn"], tuple(sorted(config.items())))
+
+
+def has_zero_gradient(command: Command, datum: dict) -> bool:
+    """A forward_backward datum that cannot move a weight, e.g. of a rollout group with the same reward everywhere."""
+    if command.op != CommandOp.FORWARD_BACKWARD:
+        return False
+    scale = datum.get(GRADIENT_SCALE_KEYS.get(command.payload["loss_fn"]))
+    return scale is not None and not any(scale)  # NaN is truthy: it keeps its backward
 
 
 class ModelRequestQueue:
@@ -56,6 +65,7 @@ class ModelRequestQueue:
                 pending.datums = next_command.payload["datums"]
                 pending.remaining = len(pending.datums)
                 pending.outputs = [None] * len(pending.datums)
+                pending.zero_gradient = [has_zero_gradient(next_command, datum) for datum in pending.datums]
             self.queue.append(pending)
 
     def append_gateway(self, command: Command) -> None:
