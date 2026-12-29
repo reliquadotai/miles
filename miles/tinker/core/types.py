@@ -52,6 +52,16 @@ INTEGER_LOSS_INPUTS = ("draw_keys", "group_ids")
 SUBSTITUTED_LOSS_FNS = ("importance_sampling", "ppo", "cispo", "dro", "gspo")
 VERIFIED_LOSS_FNS = (*SUBSTITUTED_LOSS_FNS, "cross_entropy")
 
+# the loss input every term of the loss is multiplied by: a datum where it is zero everywhere has a zero gradient.
+# Absent: dro (its divergence term does not depend on the advantage) and the losses the gateway judges by group
+GRADIENT_SCALE_KEYS = {
+    "cross_entropy": "weights",
+    "importance_sampling": "advantages",
+    "ppo": "advantages",
+    "cispo": "advantages",
+    "gspo": "advantages",
+}
+
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
     "cross_entropy": ("weights",),
@@ -126,6 +136,10 @@ class GatewayConfig:
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
 
+    # a forward_backward datum whose gradient is zero (GRADIENT_SCALE_KEYS) runs the forward alone: same outputs,
+    # verdicts and routing statistics, no backward
+    skip_zero_gradient_backward: bool = False
+
     full_training: bool = False
     # Tinker mode: samples are registered at sample time and verified when they come back in a built-in loss
     verify_samples: bool = False
@@ -137,6 +151,8 @@ class GatewayConfig:
     def __post_init__(self) -> None:
         if self.full_training and self.n_slots != 1:
             raise ValueError("full training supports one active model per trainer")
+        if self.full_training and self.skip_zero_gradient_backward:
+            raise ValueError("full training counts every forward_backward of a step; it cannot skip a backward")
 
 
 @dataclass

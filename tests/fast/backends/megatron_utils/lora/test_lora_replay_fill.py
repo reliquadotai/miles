@@ -275,10 +275,11 @@ def test_each_microbatch_gives_its_datums_their_own_counts(unit, monkeypatch):
         0: [1, 2], 2: [6], 1: [3, 4, 5], 3: [7, 8]}
 
 
-def test_forward_only_returns_no_routing_over(unit, monkeypatch):
+def test_forward_only_returns_the_same_routing_over(unit, monkeypatch):
+    """The gateway runs the forward alone for a datum with a zero gradient, and still reads its routing stats."""
     model, _ = unit
     per_datum = _stats_unit(model, monkeypatch, [([4, 7], [3, 4], [1, 2, 0, 3, 4, 5, 0, 0])], forward_only=True)
-    assert all("routing_over" not in o for o in per_datum)
+    assert {o["sample_index"]: o["routing_over"].tolist() for o in per_datum} == {4: [1, 2], 7: [3, 4, 5]}
 
 
 def test_a_replayed_forward_without_stats_warns_once_per_work_unit(unit, monkeypatch, caplog):

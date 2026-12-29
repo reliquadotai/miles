@@ -33,6 +33,17 @@ from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, init_or
 logger = logging.getLogger(__name__)
 
 
+def _may_train_router_loss(args) -> bool:
+    """An MoE auxiliary loss has a gradient whatever the datum's advantages; an unset coefficient may come from the
+    checkpoint's config (``router_aux_loss_coef``)."""
+    base_args = args.raw_megatron.base_args
+    if not base_args.get("num_experts"):
+        return False
+    coefficient = base_args.get("moe_aux_loss_coeff")
+    coefficients = coefficient if isinstance(coefficient, list) else [coefficient]
+    return any(value != 0 for value in coefficients) or bool(base_args.get("moe_z_loss_coeff"))
+
+
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
     assert args.tinker_full_training or args.multi_lora, "select --tinker-full-training or --multi-lora-n-adapters"
@@ -93,6 +104,9 @@ async def serve(args, *, disposer: Disposer):
         base_model=args.tinker_base_model or args.hf_checkpoint,
         n_slots=1 if args.tinker_full_training else args.multi_lora_n_adapters,
         full_training=args.tinker_full_training,
+        skip_zero_gradient_backward=not (
+            args.tinker_full_training or args.tinker_backward_zero_gradient or _may_train_router_loss(args)
+        ),
         checkpoint_root=args.tinker_checkpoint_root,
         public_url=args.tinker_public_url,
         verify_samples=args.tinker_market_url is not None,

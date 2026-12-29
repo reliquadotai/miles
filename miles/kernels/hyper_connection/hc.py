@@ -1,8 +1,9 @@
 """Triton hyper-connection kernels for Qwen3.8-Next (Qwen4Exp).
 
 Every reduction and elementwise step runs in fp32, with one cast onto the output dtype
-at the end. Token indices are promoted before multiplying by the stream width:
-long sequences can exceed 2**31 elements even when the token count fits in int32.
+at the end. The backward computes the gradient of a weight only when that weight trains.
+Token indices are promoted before multiplying by the stream width: long sequences can
+exceed 2**31 elements even when the token count fits in int32.
 """
 
 import torch
@@ -148,6 +149,7 @@ class _HCMixInject(torch.autograd.Function):
     def backward(ctx, dmixed, dh_post):
         x2d, weight, w_down, w_up, w_inject, rstd = ctx.saved_tensors
         n, eps = ctx.n, ctx.eps
+        _, weight_trains, down_trains, up_trains, inject_trains, *_ = ctx.needs_input_grad
         T, W = x2d.shape
         C = W // n
         normed, _ = grouped_rmsnorm_fwd(x2d, weight, n, eps)
@@ -161,12 +163,12 @@ class _HCMixInject(torch.autograd.Function):
             _gate_mul_mean_bwd_kernel[(T,)](dmixed, gate, normed, dgate, dnormed, T, N=n, C=C, BLOCK_C=block_c(C))
 
         dz2 = dgate * gate * (1.0 - gate)
-        dw_up = dz2.t() @ s1
+        dw_up = (dz2.t() @ s1).to(w_up.dtype) if up_trains else None
         ds1 = dz2 @ w_up.float()
         sig_z1 = torch.sigmoid(z1)
         dz1 = ds1 * sig_z1 * (1.0 + z1 * (1.0 - sig_z1))
         dz1 = dz1 / n  # z1 = (N @ w_down^T) / n
-        dw_down = dz1.t() @ normed
+        dw_down = (dz1.t() @ normed).to(w_down.dtype) if down_trains else None
         dnormed += dz1 @ w_down.float()
 
         dw_inject = None
@@ -175,11 +177,14 @@ class _HCMixInject(torch.autograd.Function):
             sig_u = torch.sigmoid(u)
             du = dh_post.float() * 2.0 * sig_u * (1.0 - sig_u)
             du = du / n
-            dw_inject = (du.t() @ normed).to(w_inject.dtype)
+            if inject_trains:
+                dw_inject = (du.t() @ normed).to(w_inject.dtype)
             dnormed += du @ w_inject.float()
 
-        x_hat = (x2d.float().view(T, n, C) * rstd.unsqueeze(-1)).view(T, W)
-        dweight = (dnormed * x_hat).sum(dim=0).to(weight.dtype)
+        dweight = None
+        if weight_trains:
+            x_hat = (x2d.float().view(T, n, C) * rstd.unsqueeze(-1)).view(T, W)
+            dweight = (dnormed * x_hat).sum(dim=0).to(weight.dtype)
 
         dx = torch.empty_like(x2d)
         if T > 0:
@@ -187,8 +192,8 @@ class _HCMixInject(torch.autograd.Function):
         return (
             dx,
             dweight,
-            dw_down.to(w_down.dtype),
-            dw_up.to(w_up.dtype),
+            dw_down,
+            dw_up,
             dw_inject,
             None,
             None,

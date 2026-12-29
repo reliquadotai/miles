@@ -24,6 +24,13 @@ class DrawingBackend(FakeBackend):
 
     async def forward_backward(self, batch_id, slot_datums, loss_fn, loss_fn_config):
         self._record("forward_backward", slot_datums=slot_datums, loss_fn=loss_fn)
+        return self._verdicts(slot_datums)
+
+    async def forward_only(self, batch_id, slot_datums, loss_fn, loss_fn_config):
+        self._record("forward_only", slot_datums=slot_datums, loss_fn=loss_fn)
+        return self._verdicts(slot_datums)
+
+    def _verdicts(self, slot_datums):
         out = []
         for i, (_, d) in enumerate(slot_datums):
             gap = [0.0] * d["target_len"]
@@ -117,3 +124,29 @@ async def test_a_forward_only_pass_is_never_marked(service):
     request_id = service.submit("tenant", "forward_only", fb_payload(model_id, 1, [d], "cross_entropy"))
     await await_settled(service, "tenant", request_id)
     assert "draw_mask" not in service.backend.named("forward_only")[0]["slot_datums"][0][1]
+
+
+async def test_a_constant_reward_group_is_verified_and_paid_without_a_backward(tmp_path):
+    service = TinkerService(
+        DrawingBackend(), make_config(tmp_path, verify_samples=True, skip_zero_gradient_backward=True))
+    task = asyncio.create_task(service.run())
+    try:
+        ids = await _sample(service)
+        model_id = await created_model(service)
+        constant = [_rl(tokens) | {"advantages": [0.0] * 4} for tokens in ([1, 2, 7, 8, 9], [1, 2, 7, 8, 4])]
+        datums = [constant[0], _rl([1, 2, 5, 5, 5]), constant[1]]
+        request_id = service.submit("tenant", "forward_backward", fb_payload(model_id, 1, datums, "ppo"))
+        settled = await await_settled(service, "tenant", request_id)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    def sent(name):
+        return [d["tokens"] for _, d in service.backend.named(name)[0]["slot_datums"]]
+
+    assert sent("forward_backward") == [[1, 2, 5, 5, 5]]
+    assert sent("forward_only") == [[1, 2, 7, 8, 9], [1, 2, 7, 8, 4]]
+    assert settled.result["op"] == "forward_backward"
+    assert [o["gap"][-1] for o in settled.result["outputs"]] == [0.0, 0.0, 5.0], "outputs in the request's order"
+    assert {v["sample_id"]: v["paid"] for v in service.sample_verdicts} == {ids[0]: True, ids[1]: False}
