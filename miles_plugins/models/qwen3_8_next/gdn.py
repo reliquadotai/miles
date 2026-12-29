@@ -6,17 +6,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
-
-try:
-    from fla.modules import FusedRMSNormGated, ShortConvolution
-except ImportError:
-    pass
-
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 from miles_plugins.models.cp_utils import build_gdn_cp_context
 from miles_plugins.models.hf_attention import HuggingfaceAttention
 from miles_plugins.models.linear_attn import gdn_kernel
 from miles_plugins.models.qwen3_5.model import _get_text_config
+from miles_plugins.models.qwen3_8_next.fla_configs import pin_fla_launch_configs
+
+try:
+    from fla.modules import FusedRMSNormGated, ShortConvolution
+
+    pin_fla_launch_configs()
+except ImportError:
+    pass
 
 
 # Adapted from Qwen3NextGatedDeltaNet but with separate in_proj_qkv and in_proj_z
