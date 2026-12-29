@@ -36,6 +36,17 @@ class TrainConfig(BaseConfig):
             ),
         ),
     ] = "te"
+    qwen3_8_next_hc_matmul: A[
+        str,
+        Arg(
+            choices=("fp32", "tf32"),
+            help=(
+                "Precision of the matrix products in the Qwen3.8-Next (Qwen4) hyper-connection gates. 'tf32' keeps "
+                "fp32 tensors and is faster; its rounding moves log-probs about as much as packing the same rows "
+                "differently does."
+            ),
+        ),
+    ] = "fp32"
     true_on_policy_mode: A[bool, Arg(help="Whether to enable true-on-policy mode.")] = False
     train_env_vars: A[
         Any,

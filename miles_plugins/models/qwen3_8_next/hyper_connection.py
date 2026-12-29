@@ -37,6 +37,7 @@ class Qwen38NextHyperConnection(MegatronModule):
         self.n = hc_count if hc_count is not None else config.num_residual_streams
         self.hidden_size = config.hidden_size
         self.norm_eps = config.layernorm_epsilon
+        self.tf32 = config.qwen3_8_next_hc_tf32
         self.use_combine = use_combine
 
         lowrank = config.qwen3_8_next_hc_lowrank
@@ -84,6 +85,7 @@ class Qwen38NextHyperConnection(MegatronModule):
             self.block_inject_weight,
             self.n,
             self.norm_eps,
+            tf32=self.tf32,
         )
         return aggregated, None, h_post, hidden_states
 
@@ -124,6 +126,7 @@ class Qwen38NextHCHeadContraction(MegatronModule):
         self.n = hc_count if hc_count is not None else config.num_residual_streams
         self.hidden_size = config.hidden_size
         self.norm_eps = config.layernorm_epsilon
+        self.tf32 = config.qwen3_8_next_hc_tf32
 
         lowrank = config.qwen3_8_next_hc_lowrank
         wide = self.n * self.hidden_size
@@ -148,6 +151,7 @@ class Qwen38NextHCHeadContraction(MegatronModule):
             None,
             self.n,
             self.norm_eps,
+            tf32=self.tf32,
         )
         return mixed
 

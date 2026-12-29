@@ -79,7 +79,9 @@ def serve(args: ScriptArgs):
         f"--multi-lora-n-adapters {args.n_adapters} "
         f'--target-modules "{args.target_modules}" '
         # several clients' rows share one backward: an 8B base at 8192 tokens/GPU fits 80 GB only with full recompute
-        "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1"
+        "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1 "
+        # read by Qwen4 only; measured on its LoRA training. --extra-args "--qwen3-8-next-hc-matmul fp32" goes back
+        "--qwen3-8-next-hc-matmul tf32"
     )
     if args.mode == "full":
         lora_args = "--tinker-full-training --use-distributed-optimizer --no-gradient-accumulation-fusion"

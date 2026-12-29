@@ -97,3 +97,32 @@ def test_one_trained_weight_gets_its_own_gradient():
         mixed, h_post = hc.hc_mix_inject(x, *weights, N, EPS)
         (mixed.sin().sum() + h_post.cos().sum()).backward()
         assert torch.equal(weights[i].grad, everything[i])
+
+
+@pytest.fixture
+def tf32_off():
+    """The process-wide switch, off for the test (monkeypatch cannot undo it: torch refuses the delattr)."""
+    matmul = torch.backends.cuda.matmul
+    previous, matmul.allow_tf32 = matmul.allow_tf32, False
+    yield matmul
+    matmul.allow_tf32 = previous
+
+
+def test_tf32_covers_every_gate_product_and_no_weight_gradient(monkeypatch, tf32_off):
+    """CPU has no TF32: record the switch at each product, and that the caller's setting comes back."""
+    matmul, seen, linear = tf32_off, [], F.linear
+    monkeypatch.setattr(hc.F, "linear", lambda *args: seen.append(matmul.allow_tf32) or linear(*args))
+    reference, seen[:] = _backward(hc.hc_mix_inject), []
+    ours = _backward(lambda *args: hc.hc_mix_inject(*args, tf32=True))
+    # forward: down, up, inject; backward: the same three again, then up, down, inject transposed
+    assert seen == [True] * 9 and matmul.allow_tf32 is False
+    assert all(torch.equal(a, b) for a, b in zip(ours[:3], reference[:3], strict=True))
+    seen.clear()
+    _backward(hc.hc_mix_inject)
+    assert seen == [False] * 9
+
+
+def test_a_failing_tf32_product_restores_the_switch(tf32_off):
+    with pytest.raises(RuntimeError):
+        hc._linear(torch.ones(2, 3), torch.ones(2, 4), tf32=True)
+    assert tf32_off.allow_tf32 is False
